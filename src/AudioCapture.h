@@ -9,6 +9,10 @@
 
 #include "VUBallistics.h"
 
+#include "VuAudioDsp.h"
+
+#include <vector>
+
 #if defined(__APPLE__)
 // Forward declarations for CoreAudio types
 struct AudioQueueBuffer;
@@ -41,7 +45,7 @@ class AudioCapture final : public QObject {
         double referenceDbfs = -18.0;
         bool referenceDbfsOverride = false;
         int sampleRate = 48000;
-        unsigned long framesPerBuffer = 512;
+        unsigned long framesPerBuffer = 1024;
 
         // Optional: override device name (sink or source on Linux, device UID on macOS)
         QString deviceName;
@@ -131,8 +135,13 @@ class AudioCapture final : public QObject {
     pa_stream* stream_ = nullptr;
 
     // Async stream setup result: 0 = pending, 1 = ready, 2 = failed.
-    // switchDevice waits on this so success means a live stream.
     std::atomic<int> streamState_{0};
+
+    // DSP state por instância (mesmo padrão do backend macOS).
+    // Antes eram 'static' dentro do callback, sobreviviam ao switchDevice
+    // e causavam click na troca de dispositivo.
+    VuAudioDspState dspState_;
+    std::vector<float> floatBuffer_;
 #endif
 
     VUBallistics ballisticsL_;

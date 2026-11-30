@@ -28,16 +28,23 @@ bool isValidStyleValue(int v) {
 // CLI --device-name stays authoritative; otherwise restore the last
 // menu-selected source so a non-default mic survives restarts.
 AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
-    if (!options.deviceName.isEmpty()) {
-        return options;
+    if (options.deviceName.isEmpty()) {
+        const QString saved = appSettings().value(QStringLiteral("audioSource")).toString();
+        if (!saved.isEmpty()) {
+            options.deviceName = saved;
+            options.deviceType = saved.endsWith(QLatin1String(".monitor")) ? 0 : 1;
+        }
     }
-    const QString saved = appSettings().value(QStringLiteral("audioSource")).toString();
-    if (!saved.isEmpty()) {
-        options.deviceName = saved;
-        options.deviceType = saved.endsWith(QLatin1String(".monitor")) ? 0 : 1;
+
+    // Referência dBFS persiste entre execuções (CLI continua autoritativo
+    // quando explicitamente setado — referenceDbfsOverride é true).
+    if (!options.referenceDbfsOverride) {
+        const int savedRef = appSettings().value(QStringLiteral("audio/referenceDbfs"), -18).toInt();
+        options.referenceDbfs = savedRef;
+        options.referenceDbfsOverride = true;   // consome a decisão
     }
     return options;
-}
+}// namespace
 
 } // namespace
 
@@ -300,8 +307,9 @@ void MainWindow::onDeviceSelected(QAction* action) {
 }
 
 void MainWindow::onReferenceSelected(QAction* action) {
-    int referenceDb = action->data().toInt();
+    const int referenceDb = action->data().toInt();
     audio_.setReferenceDbfs(static_cast<double>(referenceDb));
+    appSettings().setValue(QStringLiteral("audio/referenceDbfs"), referenceDb);
 }
 
 void MainWindow::refreshDeviceMenu() { populateDeviceMenu(); }

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include <QElapsedTimer>
+#include <QDebug>
 #include <QFontDatabase>
 #include <QPainter>
 #include <QPainterPath>
@@ -143,6 +145,20 @@ void StereoVUMeterWidget::setLevels(float leftVuDb, float rightVuDb) {
 }
 
 void StereoVUMeterWidget::paintEvent(QPaintEvent*) {
+    // --- INÍCIO DO CONTADOR DE FPS ---
+    static QElapsedTimer fpsTimer;
+    static int frameCount = 0;
+    if (!fpsTimer.isValid()) {
+        fpsTimer.start();
+    }
+    frameCount++;
+    if (fpsTimer.elapsed() >= 1000) {
+        qDebug() << "FPS Atual:" << frameCount;
+        frameCount = 0;
+        fpsTimer.restart();
+    }
+    // --- FIM DO CONTADOR DE FPS ---
+
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::TextAntialiasing, true);

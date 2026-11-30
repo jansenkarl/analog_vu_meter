@@ -11,12 +11,9 @@ struct VuReferenceOptions {
 };
 
 struct VuAudioDspState {
-    float prevL = 0.0f;
-    float prevR = 0.0f;
-
+    // Removemos o prevL/prevR pois não usamos mais pré-ênfase (o VU real não tem)
     float rmsL_smooth = 0.0f;
     float rmsR_smooth = 0.0f;
-
     bool meterAwake = false;
 };
 

@@ -14,8 +14,8 @@
 #include <QPair>
 #include <pulse/pulseaudio.h>
 
-static constexpr float kAudioFloorVu = -96.0f;
-static constexpr float kAudioCeilingVu = 6.0f;
+static constexpr float kAudioFloorVu = -22.0f;
+static constexpr float kAudioCeilingVu = 3.0f;
 
 namespace {
 
@@ -172,6 +172,10 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     ballisticsR_.reset(kAudioFloorVu);
     leftVuDb_.store(kAudioFloorVu, std::memory_order_relaxed);
     rightVuDb_.store(kAudioFloorVu, std::memory_order_relaxed);
+
+    // NEW: reset DSP state (era o motivo do click na troca)
+    dspState_ = VuAudioDspState{};
+    floatBuffer_.clear();
 
     // Update options with new device. Entries come from the source list:
     // names ending in ".monitor" are sink monitors (system output),
@@ -452,9 +456,17 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
     auto* self = static_cast<AudioCapture*>(userdata);
     const void* p = nullptr;
 
-    if (pa_stream_peek(s, &p, &length) < 0 || !p || length == 0) {
-        return;
-    }
+ if (pa_stream_peek(s, &p, &length) < 0) {
+    return;
+ }
+ if (!p) {                    // hole: precisa consumir
+    pa_stream_drop(s);
+    return;
+ }
+ if (length == 0) {
+    pa_stream_drop(s);
+    return;
+ }
 
     const pa_sample_spec* ss = pa_stream_get_sample_spec(s);
     if (!ss || ss->channels < 1) {
@@ -485,12 +497,10 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
 
     // Read callbacks for a stream all run on the PulseAudio mainloop thread,
     // so one buffer is enough.
-    static std::vector<float> floatBuffer;
-    floatBuffer.resize(sampleCount);
-    convertCaptureToFloat(ss->format, p, floatBuffer.data(), sampleCount);
-    const float* data = floatBuffer.data();
+    self->floatBuffer_.resize(sampleCount);
+    convertCaptureToFloat(ss->format, p, self->floatBuffer_.data(), sampleCount);
+    const float* data = self->floatBuffer_.data();
 
-    static VuAudioDspState dspState;
     VuReferenceOptions ref;
     ref.referenceDbfs = self->options_.referenceDbfs;
     ref.referenceDbfsOverride = self->options_.referenceDbfsOverride;
@@ -505,7 +515,7 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
                                         ref,
                                         self->ballisticsL_,
                                         self->ballisticsR_,
-                                        dspState,
+                                        self->dspState_,
                                         kAudioFloorVu,
                                         kAudioCeilingVu,
                                         vuL,
@@ -562,7 +572,7 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
     // Native sample spec: asking for float32 on an s32le monitor makes the
     // server insert a converter, and that reconfiguration can cut the phase
     // of audio already playing (audible click). stream_read_callback converts.
-    pa_sample_spec nss = si->sample_spec;
+    pa_sample_spec nss = si->sample_spec; (void)nss;
 
     self->stream_ = pa_stream_new(self->context_, "VU Meter Capture", &nss, &si->channel_map);
 
@@ -577,17 +587,18 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
     pa_stream_set_read_callback(self->stream_, &AudioCapture::stream_read_callback, self);
 
     pa_buffer_attr attr;
-    attr.maxlength = (uint32_t)-1;
-    attr.tlength = (uint32_t)-1;
-    attr.prebuf = (uint32_t)-1;
-    attr.minreq = (uint32_t)-1;
+    
+    attr.tlength   = (uint32_t)-1;
+    attr.prebuf    = (uint32_t)-1;
+    attr.minreq    = (uint32_t)-1; 
     // ~100 ms. Requesting a small fragment makes the server shrink the
     // device quantum, and that reconfiguration cuts the phase of anything
     // already playing (audible click). Small requests clicked in tests;
     // this size did not.
-    attr.fragsize = self->options_.sampleRate / 10;
+    attr.fragsize = 1024 * pa_sample_size(&si->sample_spec);
+    attr.maxlength = 8192 * pa_sample_size(&si->sample_spec);
 
-    if (pa_stream_connect_record(self->stream_, si->monitor_source_name, &attr, PA_STREAM_ADJUST_LATENCY) < 0) {
+    if (pa_stream_connect_record(self->stream_, si->monitor_source_name, &attr, PA_STREAM_NOFLAGS) < 0) {
         const QString message = QStringLiteral("Failed to connect to sink monitor");
         self->lastErrorMessage_ = message;
         self->streamState_.store(2, std::memory_order_release);
@@ -619,7 +630,7 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
 
     // Same as the sink path: keep the native spec (a mic usually reports
     // s16le/s32le) and let stream_read_callback convert to float.
-    pa_sample_spec nss = si->sample_spec;
+    pa_sample_spec nss = si->sample_spec; (void)nss;
 
     self->stream_ = pa_stream_new(self->context_, "VU Meter Capture", &nss, &si->channel_map);
 
@@ -634,13 +645,15 @@ void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si,
     pa_stream_set_read_callback(self->stream_, &AudioCapture::stream_read_callback, self);
 
     pa_buffer_attr attr;
-    attr.maxlength = (uint32_t)-1;
+    attr.maxlength = 8192 * pa_sample_size(&si->sample_spec);
     attr.tlength = (uint32_t)-1;
     attr.prebuf = (uint32_t)-1;
     attr.minreq = (uint32_t)-1;
-    attr.fragsize = self->options_.sampleRate / 10; // ~100 ms, same reason as the sink path
+    attr.fragsize = 1024 * pa_sample_size(&si->sample_spec);
+    // device quantum, and that reconfiguration cuts the phase of anything
+    // already playing (audible click). This size was verified to not click.
 
-    if (pa_stream_connect_record(self->stream_, si->name, &attr, PA_STREAM_ADJUST_LATENCY) < 0) {
+    if (pa_stream_connect_record(self->stream_, si->name, &attr, PA_STREAM_NOFLAGS) < 0) {
         const QString message = QStringLiteral("Failed to connect to source");
         self->lastErrorMessage_ = message;
         self->streamState_.store(2, std::memory_order_release);
