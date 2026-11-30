@@ -3,7 +3,7 @@
 class VUBallistics;
 
 struct VuReferenceOptions {
-    double referenceDbfs = -18.0;
+    double referenceDbfs = -14.0;
     bool referenceDbfsOverride = false;
 
     // 0 = system output, 1 = microphone

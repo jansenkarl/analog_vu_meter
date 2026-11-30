@@ -39,7 +39,7 @@ AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
     // Referência dBFS persiste entre execuções (CLI continua autoritativo
     // quando explicitamente setado — referenceDbfsOverride é true).
     if (!options.referenceDbfsOverride) {
-        const int savedRef = appSettings().value(QStringLiteral("audio/referenceDbfs"), -18).toInt();
+        const int savedRef = appSettings().value(QStringLiteral("audio/referenceDbfs"), -14).toInt();
         options.referenceDbfs = savedRef;
         options.referenceDbfsOverride = true;   // consome a decisão
     }

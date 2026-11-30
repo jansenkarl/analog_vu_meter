@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
 #endif
     QCommandLineOption deviceTypeOpt(
         QStringList() << "device-type", "Device type: 0=system output, 1=microphone.", "type", "0");
-    QCommandLineOption refOpt(QStringList() << "ref-dbfs", "Reference dBFS for 0 VU.", "db", "-18");
+    QCommandLineOption refOpt(QStringList() << "ref-dbfs", "Reference dBFS for 0 VU.", "db", "-14");
 
     parser.addOption(listDevicesOpt);
     parser.addOption(deviceOpt);
