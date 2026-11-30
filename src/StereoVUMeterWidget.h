@@ -86,6 +86,19 @@ class StereoVUMeterWidget final : public QWidget {
 
     StyleParams getStyleParams() const;
 
+    // Decomposição de drawMeter. Cada helper equilibra save()/restore() próprio;
+    // a ordem de desenho é definida pela sequência de chamadas em drawMeter.
+    void drawBackground(QPainter& p, const QRectF& rect, const QRectF& face, qreal frameRadius,
+                        qreal faceRadius, const StyleParams& sp);
+    void drawNeedle(QPainter& p, const QRectF& rect, const QRectF& face, qreal faceRadius,
+                    const QPointF& pivot, qreal radius, float theta);
+    void drawBezel(QPainter& p, const QRectF& rect, qreal frameRadius);
+    void drawArcs(QPainter& p, const QRectF& rect, const QPointF& pivot, qreal radius, const StyleParams& sp);
+    void drawTicks(QPainter& p, const QRectF& rect, const QPointF& pivot, qreal radius, const StyleParams& sp);
+    void drawVuTexts(QPainter& p, const QRectF& rect, const QRectF& face, const QPointF& pivot,
+                     qreal radius, const StyleParams& sp);
+    void drawSonyLogo(QPainter& p, const QRectF& rect, const QRectF& face, const StyleParams& sp);
+
     VUSkinPackage skin_;
     void loadDefaultSkin();
 

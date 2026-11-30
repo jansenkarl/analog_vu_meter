@@ -333,15 +333,14 @@ void StereoVUMeterWidget::drawMeterImageOnly(QPainter& p,
     p.restore();
 }
 
-void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb) {
-    p.save();
-    
-    // Get style-dependent parameters
-    const StyleParams sp = getStyleParams();
+static bool isMajorTick(float v) {
+    return v == -20.0f || v == -10.0f || v == -7.0f || v == -5.0f || v == -3.0f || v == -2.0f ||
+           v == -1.0f || v == 0.0f || v == 1.0f || v == 2.0f || v == 3.0f;
+}
 
+void StereoVUMeterWidget::drawBackground(QPainter& p, const QRectF& rect, const QRectF& face,
+                                         qreal frameRadius, qreal faceRadius, const StyleParams& sp) {
     // --- Frame ---
-    const qreal frameRadius = std::min(rect.width(), rect.height()) * 0.06;
-
     QLinearGradient frameGrad(rect.topLeft(), rect.bottomRight());
     frameGrad.setColorAt(0.0, QColor(60, 62, 66));
     frameGrad.setColorAt(0.5, QColor(26, 27, 29));
@@ -352,10 +351,6 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
     p.drawRoundedRect(rect, frameRadius, frameRadius);
 
     // --- Face ---
-    const qreal inset = std::max<qreal>(10.0, rect.width() * 0.04);
-    const QRectF face = rect.adjusted(inset, inset, -inset, -inset);
-    const qreal faceRadius = frameRadius * 0.75;
-
     QLinearGradient faceGrad(face.topLeft(), face.bottomLeft());
     faceGrad.setColorAt(0.0, sp.faceColorTop);
     faceGrad.setColorAt(1.0, sp.faceColorBottom);
@@ -363,57 +358,48 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
     p.setPen(QPen(QColor(0, 0, 0, 90), 1.5));
     p.setBrush(faceGrad);
     p.drawRoundedRect(face, faceRadius, faceRadius);
+}
 
-    // --- Geometry ---
-    const QPointF pivot(face.center().x(), face.bottom() + face.height() * 0.35);
-    const qreal radius = std::min(face.width(), face.height()) * 1.00;
-
-    const float theta = vuToAngleDeg(vuDb, singleScaleTable_);
-
+void StereoVUMeterWidget::drawNeedle(QPainter& p, const QRectF& rect, const QRectF& face, qreal faceRadius,
+                                     const QPointF& pivot, qreal radius, float theta) {
     // --- Draw needle with clipping to face area ---
     // This makes the needle visible only within the face, hiding the pivot area
-    {
-        p.save();
-        
-        // Create clipping path for the face (rounded rectangle)
-        QPainterPath clipPath;
-        clipPath.addRoundedRect(face, faceRadius, faceRadius);
-        p.setClipPath(clipPath);
-        
-        // --- Needle shadow ---
-        const QPointF needleTip = polarFromBottomPivot(pivot, radius * 0.98, theta);
-        const QPointF shadowTip = needleTip + QPointF(2.0, 2.0);
+    p.save();
 
-        // For Black style, use lighter shadow; for others, dark shadow
-        QColor shadowColor = (style_ == VUMeterStyle::Black) ? QColor(0, 0, 0, 120) : QColor(0, 0, 0, 80);
-        p.setPen(QPen(shadowColor, std::max<qreal>(3.0, rect.width() * 0.008), Qt::SolidLine, Qt::RoundCap));
-        p.drawLine(pivot + QPointF(2.0, 2.0), shadowTip);
+    // Create clipping path for the face (rounded rectangle)
+    QPainterPath clipPath;
+    clipPath.addRoundedRect(face, faceRadius, faceRadius);
+    p.setClipPath(clipPath);
 
-        // --- Needle ---
-        // For Black style, use white needle; for others, black needle
-        QColor needleColor = (style_ == VUMeterStyle::Black) ? QColor(235, 235, 240) : QColor(10, 10, 10);
-        p.setPen(QPen(needleColor, std::max<qreal>(3.0, rect.width() * 0.008), Qt::SolidLine, Qt::RoundCap));
-        p.drawLine(pivot, needleTip);
-        
-        p.restore();  // Restore clipping
-    }
+    // --- Needle shadow ---
+    const QPointF needleTip = polarFromBottomPivot(pivot, radius * 0.98, theta);
+    const QPointF shadowTip = needleTip + QPointF(2.0, 2.0);
 
+    // For Black style, use lighter shadow; for others, dark shadow
+    QColor shadowColor = (style_ == VUMeterStyle::Black) ? QColor(0, 0, 0, 120) : QColor(0, 0, 0, 80);
+    p.setPen(QPen(shadowColor, std::max<qreal>(3.0, rect.width() * 0.008), Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(pivot + QPointF(2.0, 2.0), shadowTip);
+
+    // --- Needle ---
+    // For Black style, use white needle; for others, black needle
+    QColor needleColor = (style_ == VUMeterStyle::Black) ? QColor(235, 235, 240) : QColor(10, 10, 10);
+    p.setPen(QPen(needleColor, std::max<qreal>(3.0, rect.width() * 0.008), Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(pivot, needleTip);
+
+    p.restore();  // Restore clipping
+}
+
+void StereoVUMeterWidget::drawBezel(QPainter& p, const QRectF& rect, qreal frameRadius) {
     // --- Bezel (drawn after needle so it appears on top) ---
     const qreal bezelInset = std::max<qreal>(6.0, rect.width() * 0.02);
     const QRectF bezel = rect.adjusted(bezelInset, bezelInset, -bezelInset, -bezelInset);
     p.setPen(QPen(QColor(0, 0, 0, 45), 1.0));
     p.setBrush(Qt::NoBrush);
     p.drawRoundedRect(bezel, frameRadius * 0.85, frameRadius * 0.85);
+}
 
-    // --- Tick radii ---
-    const qreal tickR1 = radius * 0.98;
-    const qreal tickR2Major = radius * 1.10;
-    const qreal tickR2Minor = radius * 1.06;
-
-    // --- Tick values (major + minor) ---
-    const QList<float> labels = {-22.0f, -20.0f, -10.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f,
-                                 -2.0f,  -1.0f,  -0.5f,  0.0f,  0.5f,  1.0f,  2.0f,  3.0f};
-
+void StereoVUMeterWidget::drawArcs(QPainter& p, const QRectF& rect, const QPointF& pivot, qreal radius,
+                                   const StyleParams& sp) {
     // --- Arc geometry ---
     const qreal blackWidth = 2.0;
     const qreal redWidth = std::max<qreal>(3.0, rect.width() * 0.018);
@@ -445,11 +431,22 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
     // --- Red arc: +18° → +47° ---
     p.setPen(QPen(sp.redZoneColor, redWidth, Qt::SolidLine, Qt::FlatCap));
     p.drawArc(redRect, arcStart(a3), arcSpan(a0, a3));
-    
+}
+
+void StereoVUMeterWidget::drawTicks(QPainter& p, const QRectF& rect, const QPointF& pivot, qreal radius,
+                                    const StyleParams& sp) {
+    // --- Tick radii ---
+    const qreal tickR1 = radius * 0.98;
+    const qreal tickR2Major = radius * 1.10;
+    const qreal tickR2Minor = radius * 1.06;
+
+    // --- Tick values (major + minor) ---
+    const QList<float> labels = {-22.0f, -20.0f, -10.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f,
+                                 -2.0f,  -1.0f,  -0.5f,  0.0f,  0.5f,  1.0f,  2.0f,  3.0f};
+
     // --- Tick marks ---
     for (float v : labels) {
-        bool major = (v == -20.0f || v == -10.0f || v == -7.0f || v == -5.0f || v == -3.0f || v == -2.0f ||
-                      v == -1.0f || v == 0.0f || v == 1.0f || v == 2.0f || v == 3.0f);
+        const bool major = isMajorTick(v);
 
         const float a = vuToAngleDeg(v, singleScaleTable_);
 
@@ -477,14 +474,17 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
             // Scale label bounding box with font size
             const qreal labelBoxScale = sp.labelSizeFactor / 0.033;  // Relative to original
             const QPointF pt = polarFromBottomPivot(pivot, radius * 1.17, a);
-            const QRectF tr(pt.x() - 18.0 * labelBoxScale, pt.y() - 10.0 * labelBoxScale, 
+            const QRectF tr(pt.x() - 18.0 * labelBoxScale, pt.y() - 10.0 * labelBoxScale,
                            36.0 * labelBoxScale, 20.0 * labelBoxScale);
 
             p.setPen(v > 0.0f ? sp.redZoneColor : sp.labelColor);
             p.drawText(tr, Qt::AlignCenter, t);
         }
     }
+}
 
+void StereoVUMeterWidget::drawVuTexts(QPainter& p, const QRectF& rect, const QRectF& face,
+                                      const QPointF& pivot, qreal radius, const StyleParams& sp) {
     // --- VU text ---
     auto drawVuTextAt = [&](float angleDeg, float radiusMul, qreal fontSize) {
         // Compute position on arc
@@ -506,7 +506,7 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
 
         // Scale text rect with font size
         const qreal vuBoxScale = fontSize / (rect.height() * 0.045);
-        const QRectF vuRect(-face.width() * 0.20 * vuBoxScale, -face.height() * 0.06 * vuBoxScale, 
+        const QRectF vuRect(-face.width() * 0.20 * vuBoxScale, -face.height() * 0.06 * vuBoxScale,
                            face.width() * 0.40 * vuBoxScale, face.height() * 0.12 * vuBoxScale);
 
         p.drawText(vuRect, Qt::AlignCenter, "VU");
@@ -514,7 +514,7 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
     };
 
     const qreal vuFontSize = rect.height() * sp.vuTextSizeFactor;
-    
+
     if (sp.singleVuText) {
         // Single centered VU text (Sony/Modern style)
         drawVuTextAt(0.0f, sp.vuTextRadius, vuFontSize);
@@ -523,32 +523,63 @@ void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb)
         drawVuTextAt(-33.0f, sp.vuTextRadius, vuFontSize);
         drawVuTextAt(33.0f, sp.vuTextRadius, vuFontSize);
     }
+}
 
+void StereoVUMeterWidget::drawSonyLogo(QPainter& p, const QRectF& rect, const QRectF& face,
+                                       const StyleParams& sp) {
     // --- SONY logo for Sony style ---
     if (style_ == VUMeterStyle::Sony && !sonyFontFamily_.isEmpty()) {
         p.save();
-        
+
         QFont sonyFont(sonyFontFamily_);
         sonyFont.setPointSizeF(rect.height() * 0.075);  // Adjust size as needed
         sonyFont.setBold(false);
         p.setFont(sonyFont);
         p.setPen(sp.labelColor);
-        
+
         // Position in top-left corner of face with some padding
         const qreal padding = face.width() * 0.04;
         const qreal sonyX = face.left() + padding;
         const qreal sonyY = face.top() + padding;
-        
+
         // Apply vertical compression (0.80 = 20% shorter height)
         p.translate(sonyX, sonyY);
         p.scale(1.0, 0.80);
-        
+
         // Draw at origin since we've already translated
         const QRectF sonyRect(0, 0, face.width() * 0.25, face.height() * 0.15 / 0.80);
         p.drawText(sonyRect, Qt::AlignLeft | Qt::AlignTop, "SONY");
-        
+
         p.restore();
     }
+}
+
+void StereoVUMeterWidget::drawMeter(QPainter& p, const QRectF& rect, float vuDb) {
+    p.save();
+
+    // Get style-dependent parameters
+    const StyleParams sp = getStyleParams();
+
+    // --- Geometry (cálculo puro; ordem de desenho fixada pelas chamadas abaixo) ---
+    const qreal frameRadius = std::min(rect.width(), rect.height()) * 0.06;
+
+    const qreal inset = std::max<qreal>(10.0, rect.width() * 0.04);
+    const QRectF face = rect.adjusted(inset, inset, -inset, -inset);
+    const qreal faceRadius = frameRadius * 0.75;
+
+    const QPointF pivot(face.center().x(), face.bottom() + face.height() * 0.35);
+    const qreal radius = std::min(face.width(), face.height()) * 1.00;
+
+    const float theta = vuToAngleDeg(vuDb, singleScaleTable_);
+
+    // Ordem de desenho: fundo (frame+face), agulha, bezel, arcos, ticks, textos VU, logo.
+    drawBackground(p, rect, face, frameRadius, faceRadius, sp);
+    drawNeedle(p, rect, face, faceRadius, pivot, radius, theta);
+    drawBezel(p, rect, frameRadius);
+    drawArcs(p, rect, pivot, radius, sp);
+    drawTicks(p, rect, pivot, radius, sp);
+    drawVuTexts(p, rect, face, pivot, radius, sp);
+    drawSonyLogo(p, rect, face, sp);
 
     // --- Pivot cap (no longer needed since needle is clipped, but keep the line) ---
     const qreal capR = std::max<qreal>(10.0, rect.width() * 0.04);
