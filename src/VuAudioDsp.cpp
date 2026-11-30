@@ -71,8 +71,11 @@ void processInterleavedFloatAudioToVuDb(const float* data,
         effectiveRefDbfs = -14.0f; // System output mode
     }
 
-    const float targetVuL = dbfsL - effectiveRefDbfs;
-    const float targetVuR = dbfsR - effectiveRefDbfs;
+    // Limita o alvo à escala física do medidor (batente inferior e superior).
+// Sem isso, no silêncio absoluto o alvo vai para -240 dB, e a agulha
+// demora uma eternidade para subir quando o som volta.
+   const float targetVuL = std::clamp(dbfsL - effectiveRefDbfs, minVu, maxVu);
+   const float targetVuR = std::clamp(dbfsR - effectiveRefDbfs, minVu, maxVu);
 
     if (!state.meterAwake && (rmsL_vu > 0.002f || rmsR_vu > 0.002f)) {
         ballisticsL.reset(targetVuL);
