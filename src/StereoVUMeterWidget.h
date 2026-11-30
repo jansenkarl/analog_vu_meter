@@ -47,7 +47,26 @@ class StereoVUMeterWidget final : public QWidget {
     QString sonyFontFamily_; // Font family name for SONY logo
 
     //QPixmap meterFace_;
-    void drawMeterImageOnly(QPainter& p, const QRectF& rect, float vuDb, VUMeterSkin& skin, const VUMeterScaleTable& scaleTable);
+    // Cached pre-scaled skin pixmaps: downscale once with SmoothTransformation
+    // instead of rescaling the full-size PNGs on every 60fps paint.
+    struct SkinRenderCache {
+        QPixmap face;
+        QPixmap needle;
+        QPixmap cap;
+        QSize targetSize;
+        qreal cachedDpr = 1.0;
+        QPointF pivot;
+        int skinGen = -1;
+        bool valid = false;
+    };
+    void computeSkinRects(QRectF* leftRect, QRectF* rightRect) const;
+    void ensureSkinCache(SkinRenderCache* cache, const VUMeterSkin& skin, const QRectF& targetRect);
+    void drawMeterImageOnly(QPainter& p,
+                            const QRectF& rect,
+                            float vuDb,
+                            VUMeterSkin& skin,
+                            SkinRenderCache& cache,
+                            const VUMeterScaleTable& scaleTable);
     void drawMeter(QPainter& p, const QRectF& rect, float vuDb);
     VUMeterScaleTable singleScaleTable_;
     VUMeterScaleTable leftScaleTable_;
@@ -69,4 +88,8 @@ class StereoVUMeterWidget final : public QWidget {
 
     VUSkinPackage skin_;
     void loadDefaultSkin();
+
+    SkinRenderCache leftCache_;
+    SkinRenderCache rightCache_;
+    int skinGen_ = 0;
 };

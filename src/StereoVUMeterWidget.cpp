@@ -29,6 +29,7 @@ void StereoVUMeterWidget::setSkinPackage(const VUSkinPackage& skin,
     singleScaleTable_ = singleScale;
     leftScaleTable_ = leftScale;
     rightScaleTable_ = rightScale;
+    ++skinGen_;
     update();
 }
 
@@ -190,52 +191,128 @@ void StereoVUMeterWidget::paintEvent(QPaintEvent*) {
         drawMeter(p, leftRect, left_);
         drawMeter(p, rightRect, right_);
     } else {
-        // --- Skin mode ---
+        // --- Skin mode (cached pre-scaled pixmaps, drawn 1:1) ---
         p.fillRect(r, Qt::black);
 
-        // Draw face images
-        p.drawPixmap(leftRect, skin_.left.face, skin_.left.face.rect());
-        p.drawPixmap(rightRect, skin_.right.face, skin_.right.face.rect());
+        QRectF skinLeft;
+        QRectF skinRight;
+        computeSkinRects(&skinLeft, &skinRight);
 
-        // Draw needles + caps
-        drawMeterImageOnly(p, leftRect, left_, skin_.left, leftScaleTable_);
-        drawMeterImageOnly(p, rightRect, right_, skin_.right, rightScaleTable_);
+        ensureSkinCache(&leftCache_, skin_.left, skinLeft);
+        ensureSkinCache(&rightCache_, skin_.right, skinRight);
+
+        // Draw needles + caps (face drawn inside drawMeterImageOnly)
+        drawMeterImageOnly(p, skinLeft, left_, skin_.left, leftCache_, leftScaleTable_);
+        drawMeterImageOnly(p, skinRight, right_, skin_.right, rightCache_, rightScaleTable_);
     }
+}
+
+void StereoVUMeterWidget::computeSkinRects(QRectF* leftRect, QRectF* rightRect) const {
+    const QRectF r = rect();
+    const qreal outerPad = std::max<qreal>(14.0, r.width() * 0.02);
+    const QRectF inner = r.adjusted(outerPad, outerPad, -outerPad, -outerPad);
+
+    qreal aspect = 1.75;
+    if (!skin_.single.face.isNull()) {
+        aspect = qreal(skin_.single.face.width()) / qreal(skin_.single.face.height());
+    }
+
+    const qreal gap = skin_.isStereo ? 0.0 : std::max<qreal>(16.0, inner.width() * 0.03);
+
+    qreal meterW = (inner.width() - gap) / 2.0;
+    qreal meterH = meterW / aspect;
+
+    if (meterH > inner.height()) {
+        meterH = inner.height();
+        meterW = meterH * aspect;
+    }
+
+    const qreal y = inner.center().y() - meterH / 2.0;
+
+    *leftRect = QRectF(inner.left(), y, meterW, meterH);
+    *rightRect = QRectF(leftRect->right() + gap, y, meterW, meterH);
+}
+
+void StereoVUMeterWidget::ensureSkinCache(SkinRenderCache* cache, const VUMeterSkin& skin, const QRectF& targetRect) {
+    if (!cache)
+        return;
+    if (skin.face.isNull() || skin.needle.isNull() || skin.cap.isNull()) {
+        cache->valid = false;
+        return;
+    }
+
+    const QSize targetSize(qMax(1, qRound(targetRect.width())), qMax(1, qRound(targetRect.height())));
+    const qreal dpr = devicePixelRatioF();
+
+    if (cache->valid && cache->targetSize == targetSize && qFuzzyCompare(cache->cachedDpr, dpr) &&
+        cache->skinGen == skinGen_) {
+        return;
+    }
+
+    const QSize deviceSize(qMax(1, qRound(targetRect.width() * dpr)), qMax(1, qRound(targetRect.height() * dpr)));
+    auto smoothScale = [&](const QPixmap& src) {
+        QPixmap out = src.scaled(deviceSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        out.setDevicePixelRatio(dpr);
+        return out;
+    };
+
+    cache->face = smoothScale(skin.face);
+    cache->needle = smoothScale(skin.needle);
+    cache->cap = smoothScale(skin.cap);
+
+    const qreal scaleX = targetRect.width() / qreal(skin.face.width());
+    const qreal scaleY = targetRect.height() / qreal(skin.face.height());
+    cache->pivot =
+        QPointF(targetRect.left() + skin.calib.pivotX * scaleX, targetRect.top() + skin.calib.pivotY * scaleY);
+
+    cache->targetSize = targetSize;
+    cache->cachedDpr = dpr;
+    cache->skinGen = skinGen_;
+    cache->valid = !cache->face.isNull();
 }
 
 void StereoVUMeterWidget::drawMeterImageOnly(QPainter& p,
                                              const QRectF& rect,
                                              float vuDb,
                                              VUMeterSkin& skin,
+                                             SkinRenderCache& cache,
                                              const VUMeterScaleTable& scaleTable) {
+    if (!cache.valid) {
+        // Fallback: direct draw if cache could not be built.
+        p.drawPixmap(rect, skin.face, skin.face.rect());
+        p.save();
+        const qreal scaleX = rect.width() / skin.face.width();
+        const qreal scaleY = rect.height() / skin.face.height();
+        const QPointF pivot(rect.left() + skin.calib.pivotX * scaleX, rect.top() + skin.calib.pivotY * scaleY);
+        p.translate(pivot);
+        p.rotate(vuToAngleDeg(vuDb, scaleTable));
+        p.translate(-pivot);
+        p.drawPixmap(rect, skin.needle, skin.needle.rect());
+        p.restore();
+        p.drawPixmap(rect, skin.cap, skin.cap.rect());
+        return;
+    }
+
     p.save();
 
-    // --- Compute pivot in widget coordinates ---
-    const qreal scaleX = rect.width() / skin.face.width();
-    const qreal scaleY = rect.height() / skin.face.height();
+    // --- Static face: already at target size, no resampling ---
+    p.drawPixmap(rect.topLeft(), cache.face);
 
-    const QPointF pivot(rect.left() + skin.calib.pivotX * scaleX, rect.top() + skin.calib.pivotY * scaleY);
-
-    // --- Compute rotation angle ---
-    const float angleDeg = vuToAngleDeg(vuDb, scaleTable);
-
-    // --- Rotate ONLY the needle ---
+    // --- Rotate ONLY the needle (smooth rotation on small cached image) ---
     {
         p.save();
 
-        // Rotate around pivot
-        p.translate(pivot);
-        p.rotate(angleDeg);
-        p.translate(-pivot);
+        p.translate(cache.pivot);
+        p.rotate(vuToAngleDeg(vuDb, scaleTable));
+        p.translate(-cache.pivot);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawPixmap(rect.topLeft(), cache.needle);
 
-        // Draw needle exactly as before (same rect)
-        p.drawPixmap(rect, skin.needle, skin.needle.rect());
-
-        p.restore(); // <-- restores painter so cap is NOT rotated
+        p.restore();
     }
 
-    // --- Draw cap overlay (no rotation) ---
-    p.drawPixmap(rect, skin.cap, skin.cap.rect());
+    // --- Draw cap overlay (no rotation, no resampling) ---
+    p.drawPixmap(rect.topLeft(), cache.cap);
 
     p.restore();
 }
@@ -496,4 +573,5 @@ void StereoVUMeterWidget::loadDefaultSkin() {
     singleScaleTable_ = builtInDefaultScaleTable();
     leftScaleTable_ = singleScaleTable_;
     rightScaleTable_ = singleScaleTable_;
+    ++skinGen_;
 }

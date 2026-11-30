@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QActionGroup>
+#include <QElapsedTimer>
 #include <QMainWindow>
 
 #include "AudioCapture.h"
@@ -10,6 +11,9 @@ class StereoVUMeterWidget;
 class QCloseEvent;
 class QMenu;
 class QAction;
+class QMoveEvent;
+class QResizeEvent;
+class QTimer;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -20,6 +24,8 @@ class MainWindow final : public QMainWindow {
 
   protected:
     void closeEvent(QCloseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void moveEvent(QMoveEvent* event) override;
 
   private slots:
     void onDeviceSelected(QAction* action);
@@ -35,11 +41,23 @@ class MainWindow final : public QMainWindow {
     void populateDeviceMenu();
     void populateReferenceMenu();
     void populateStyleMenu();
+    void saveAppearanceSettings();
+    void saveWindowGeometry();
+    void restoreAppearanceSettings();
 
     AudioCapture audio_;
     StereoVUMeterWidget* meter_ = nullptr;
 
     SkinManager skinManager_;
+
+    // Debounces geometry saves: Hyprland open/close animations emit
+    // transient sizes; only the settled size gets persisted.
+    QTimer* geomSaveTimer_ = nullptr;
+
+    // Suppresses duplicate error dialogs: a failed switchDevice already
+    // reports through its return path, and the async signal fires too.
+    QElapsedTimer errorDialogTimer_;
+    QString lastErrorMessage_;
 
     // Menu components
     QMenu* audioMenu_ = nullptr;
