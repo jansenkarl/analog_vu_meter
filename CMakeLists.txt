@@ -184,3 +184,8 @@ if(APPLE)
         message(WARNING "macdeployqt not found - Qt frameworks will not be bundled automatically")
     endif()
 endif()
+
+# Teste unitário da Escala
+add_executable(test_scale tests/test_scale.cpp src/VUMeterScale.cpp)
+target_include_directories(test_scale PRIVATE src)
+target_link_libraries(test_scale PRIVATE Qt6::Core)
