@@ -84,8 +84,8 @@ void processInterleavedFloatAudioToVuDb(const float* data,
     }
 
     // --- Aplica a física mecânica real (Massa-Mola-Amortecedor) ---
-    float vuL = ballisticsL.process(targetVuL, dt);
-    float vuR = ballisticsR.process(targetVuR, dt);
+    float vuL = ballisticsL.process(targetVuL, dt, minVu);
+    float vuR = ballisticsR.process(targetVuR, dt, minVu);
 
     // --- Clamp to meter scale ---
     vuL = std::clamp(vuL, minVu, maxVu);
