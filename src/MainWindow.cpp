@@ -12,6 +12,7 @@
 #if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
 #include "SkinImporter.h"
 #endif
+#include "SkinPickerDialog.h"
 #include "StereoVUMeterWidget.h"
 #include "version.h"
 
@@ -179,15 +180,22 @@ void MainWindow::createMenuBar() {
     styleMenu_ = menuBar->addMenu(tr("&Style"));
 
     vectorStyleMenu_ = styleMenu_->addMenu(tr("&Vector"));
-    skinStyleMenu_ = styleMenu_->addMenu(tr("&Skin"));
+    styleMenu_->addSeparator();
+
+    // Skins open a Spotlight-style picker dialog: 70+ skins do not fit
+    // a readable QMenu, and Import belongs next to the picker.
+    QAction* skinPickerAction = styleMenu_->addAction(tr("&Skin..."));
+    connect(skinPickerAction, &QAction::triggered, this, &MainWindow::openSkinPicker);
+
+    QAction* importSkinAction = styleMenu_->addAction(tr("Import Skin..."));
+    connect(importSkinAction, &QAction::triggered, this, &MainWindow::importSkin);
+#if !defined(ANALOGVU_HAS_LIBZIP) || (ANALOGVU_HAS_LIBZIP == 0)
+    importSkinAction->setEnabled(false);
+#endif
 
     vectorStyleActionGroup_ = new QActionGroup(this);
     vectorStyleActionGroup_->setExclusive(true);
     connect(vectorStyleActionGroup_, &QActionGroup::triggered, this, &MainWindow::onVectorStyleSelected);
-
-    skinStyleActionGroup_ = new QActionGroup(this);
-    skinStyleActionGroup_->setExclusive(true);
-    connect(skinStyleActionGroup_, &QActionGroup::triggered, this, &MainWindow::onSkinSelected);
 
     skinManager_.scan();
     populateStyleMenu();
@@ -327,18 +335,14 @@ void MainWindow::onReferenceSelected(QAction* action) {
 void MainWindow::refreshDeviceMenu() { populateDeviceMenu(); }
 
 void MainWindow::populateStyleMenu() {
-    if (!styleMenu_ || !vectorStyleMenu_ || !skinStyleMenu_)
+    if (!styleMenu_ || !vectorStyleMenu_)
         return;
 
     for (QAction* a : vectorStyleActionGroup_->actions()) {
         vectorStyleActionGroup_->removeAction(a);
     }
-    for (QAction* a : skinStyleActionGroup_->actions()) {
-        skinStyleActionGroup_->removeAction(a);
-    }
 
     vectorStyleMenu_->clear();
-    skinStyleMenu_->clear();
 
     struct VectorStyleInfo {
         QString name;
@@ -365,65 +369,22 @@ void MainWindow::populateStyleMenu() {
             action->setChecked(true);
         }
     }
-
-    QAction* defaultSkin = skinStyleMenu_->addAction(tr("Default"));
-    defaultSkin->setCheckable(true);
-    defaultSkin->setData(QStringLiteral("__default__"));
-    skinStyleActionGroup_->addAction(defaultSkin);
-
-    if (inSkinMode && skinManager_.activeSkinId().isEmpty()) {
-        defaultSkin->setChecked(true);
-    }
-
-    skinStyleMenu_->addSeparator();
-
-    const QList<SkinManager::SkinInfo> skins = skinManager_.availableSkins();
-    for (const SkinManager::SkinInfo& s : skins) {
-        QAction* action = skinStyleMenu_->addAction(s.name);
-        action->setCheckable(true);
-        action->setData(s.id);
-        skinStyleActionGroup_->addAction(action);
-
-        if (inSkinMode && !skinManager_.activeSkinId().isEmpty() && skinManager_.activeSkinId() == s.id) {
-            action->setChecked(true);
-        }
-    }
-
-    skinStyleMenu_->addSeparator();
-    QAction* importSkinAction = skinStyleMenu_->addAction(tr("Import Skin..."));
-    connect(importSkinAction, &QAction::triggered, this, &MainWindow::importSkin);
-#if !defined(ANALOGVU_HAS_LIBZIP) || (ANALOGVU_HAS_LIBZIP == 0)
-    importSkinAction->setEnabled(false);
-#endif
 }
 
-void MainWindow::onVectorStyleSelected(QAction* action) {
-    const int styleValue = action->data().toInt();
-    const VUMeterStyle style = static_cast<VUMeterStyle>(styleValue);
-
-    if (style == VUMeterStyle::Skin)
+void MainWindow::openSkinPicker() {
+    SkinPickerDialog dlg(skinManager_.activeSkinId(), skinManager_.availableSkins(), this);
+    if (dlg.exec() != QDialog::Accepted)
         return;
-
-    if (skinStyleActionGroup_ && skinStyleActionGroup_->checkedAction()) {
-        skinStyleActionGroup_->checkedAction()->setChecked(false);
-    }
-
-    skinManager_.clearActiveSkin();
-    meter_->clearSkin();
-    meter_->setStyle(style);
-    applyVuRange(audio_, nullptr);
-    saveAppearanceSettings();
+    applySkinSelection(dlg.selectedSkinId());
 }
 
-void MainWindow::onSkinSelected(QAction* action) {
-    if (!action)
+void MainWindow::applySkinSelection(const QString& skinId) {
+    if (skinId.isEmpty())
         return;
 
-    if (vectorStyleActionGroup_ && vectorStyleActionGroup_->checkedAction()) {
+    if (vectorStyleActionGroup_->checkedAction())
         vectorStyleActionGroup_->checkedAction()->setChecked(false);
-    }
 
-    const QString skinId = action->data().toString();
     if (skinId == QStringLiteral("__default__")) {
         skinManager_.clearActiveSkin();
         meter_->clearSkin();
@@ -433,13 +394,9 @@ void MainWindow::onSkinSelected(QAction* action) {
         return;
     }
 
-    if (skinId.isEmpty())
-        return;
-
     const SkinManager::LoadedSkin loaded = skinManager_.loadSkin(skinId);
     if (!loaded.ok) {
         QMessageBox::warning(this, tr("Skin Load Failed"), loaded.error);
-        populateStyleMenu();
         return;
     }
 
@@ -447,6 +404,20 @@ void MainWindow::onSkinSelected(QAction* action) {
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
     applyVuRange(audio_, &loaded.package);
+    saveAppearanceSettings();
+}
+
+void MainWindow::onVectorStyleSelected(QAction* action) {
+    const int styleValue = action->data().toInt();
+    const VUMeterStyle style = static_cast<VUMeterStyle>(styleValue);
+
+    if (style == VUMeterStyle::Skin)
+        return;
+
+    skinManager_.clearActiveSkin();
+    meter_->clearSkin();
+    meter_->setStyle(style);
+    applyVuRange(audio_, nullptr);
     saveAppearanceSettings();
 }
 
@@ -553,7 +524,6 @@ void MainWindow::importSkin() {
     const SkinManager::LoadedSkin loaded = skinManager_.loadSkin(r.skinName);
     if (!loaded.ok) {
         QMessageBox::warning(this, tr("Skin Load Failed"), loaded.error);
-        populateStyleMenu();
         return;
     }
 
@@ -562,6 +532,5 @@ void MainWindow::importSkin() {
     meter_->setStyle(VUMeterStyle::Skin);
     applyVuRange(audio_, &loaded.package);
     saveAppearanceSettings();
-    populateStyleMenu();
 #endif
 }

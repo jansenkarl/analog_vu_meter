@@ -88,6 +88,8 @@ add_executable(analog_vu_meter
     src/main.cpp
     src/MainWindow.cpp
     src/MainWindow.h
+    src/SkinPickerDialog.cpp
+    src/SkinPickerDialog.h
     src/SkinManager.cpp
     src/SkinManager.h
     src/StereoVUMeterWidget.cpp

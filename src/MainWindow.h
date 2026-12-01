@@ -31,7 +31,7 @@ class MainWindow final : public QMainWindow {
     void onDeviceSelected(QAction* action);
     void onReferenceSelected(QAction* action);
     void onVectorStyleSelected(QAction* action);
-    void onSkinSelected(QAction* action);
+    void openSkinPicker();
     void importSkin();
     void refreshDeviceMenu();
     void showAbout();
@@ -41,6 +41,7 @@ class MainWindow final : public QMainWindow {
     void populateDeviceMenu();
     void populateReferenceMenu();
     void populateStyleMenu();
+    void applySkinSelection(const QString& skinId);
     void saveAppearanceSettings();
     void saveWindowGeometry();
     void restoreAppearanceSettings();
@@ -65,9 +66,7 @@ class MainWindow final : public QMainWindow {
     QMenu* referenceMenu_ = nullptr;
     QMenu* styleMenu_ = nullptr;
     QMenu* vectorStyleMenu_ = nullptr;
-    QMenu* skinStyleMenu_ = nullptr;
     QActionGroup* deviceActionGroup_ = nullptr;
     QActionGroup* referenceActionGroup_ = nullptr;
     QActionGroup* vectorStyleActionGroup_ = nullptr;
-    QActionGroup* skinStyleActionGroup_ = nullptr;
 };
