@@ -44,7 +44,19 @@ AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
         options.referenceDbfsOverride = true;   // consome a decisão
     }
     return options;
-}// namespace
+}
+
+// The DSP clamps the needle to the active skin's scale limits
+// (skin.ini MinLevel/MaxLevel) instead of the fixed built-in range.
+// Pass nullptr when no skin is active to restore the defaults.
+void applyVuRange(AudioCapture& audio, const VUSkinPackage* package) {
+    if (!package) {
+        audio.setVuRange(AudioCapture::kDefaultMinVu, AudioCapture::kDefaultMaxVu);
+        return;
+    }
+    const VUMeterCalibration& calib = package->single.calib;
+    audio.setVuRange(static_cast<float>(calib.minLevel), static_cast<float>(calib.maxLevel));
+}
 
 } // namespace
 
@@ -399,6 +411,7 @@ void MainWindow::onVectorStyleSelected(QAction* action) {
     skinManager_.clearActiveSkin();
     meter_->clearSkin();
     meter_->setStyle(style);
+    applyVuRange(audio_, nullptr);
     saveAppearanceSettings();
 }
 
@@ -415,6 +428,7 @@ void MainWindow::onSkinSelected(QAction* action) {
         skinManager_.clearActiveSkin();
         meter_->clearSkin();
         meter_->setStyle(VUMeterStyle::Skin);
+        applyVuRange(audio_, nullptr);
         saveAppearanceSettings();
         return;
     }
@@ -432,6 +446,7 @@ void MainWindow::onSkinSelected(QAction* action) {
     skinManager_.setActiveSkinId(skinId);
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
+    applyVuRange(audio_, &loaded.package);
     saveAppearanceSettings();
 }
 
@@ -511,6 +526,7 @@ void MainWindow::restoreAppearanceSettings() {
     skinManager_.setActiveSkinId(skinId);
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
+    applyVuRange(audio_, &loaded.package);
     populateStyleMenu();
 }
 
@@ -544,6 +560,7 @@ void MainWindow::importSkin() {
     skinManager_.setActiveSkinId(r.skinName);
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
+    applyVuRange(audio_, &loaded.package);
     saveAppearanceSettings();
     populateStyleMenu();
 #endif

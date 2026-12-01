@@ -70,6 +70,13 @@ class AudioCapture final : public QObject {
     double referenceDbfs() const;
     void setReferenceDbfs(double value);
 
+    // Physical scale limits used by the DSP clamps. Defaults match the
+    // built-in meter face; MainWindow overrides them with the active
+    // skin's skin.ini MinLevel/MaxLevel. Ignored if minVu >= maxVu.
+    static constexpr float kDefaultMinVu = -22.0f;
+    static constexpr float kDefaultMaxVu = 3.0f;
+    void setVuRange(float minVu, float maxVu);
+
     float leftVuDb() const;
     float rightVuDb() const;
 
@@ -114,6 +121,11 @@ class AudioCapture final : public QObject {
 
     std::atomic<float> leftVuDb_{-22.0f};
     std::atomic<float> rightVuDb_{-22.0f};
+
+    // Active skin's scale limits (see setVuRange). Atomic: written by the
+    // UI thread on skin change, read on the PulseAudio callback thread.
+    std::atomic<float> minVu_{kDefaultMinVu};
+    std::atomic<float> maxVu_{kDefaultMaxVu};
 
     std::atomic<bool> running_{false};
 

@@ -14,9 +14,6 @@
 #include <QPair>
 #include <pulse/pulseaudio.h>
 
-static constexpr float kAudioFloorVu = -22.0f;
-static constexpr float kAudioCeilingVu = 3.0f;
-
 namespace {
 
 // The stream is opened with the device's native sample spec so PulseAudio
@@ -74,8 +71,8 @@ void convertCaptureToFloat(pa_sample_format_t format, const void* src, float* ds
 } // namespace
 
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
-    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName), ballisticsL_(kAudioFloorVu),
-      ballisticsR_(kAudioFloorVu) {}
+    : QObject(parent), options_(options), currentDeviceUID_(options.deviceName), ballisticsL_(kDefaultMinVu),
+      ballisticsR_(kDefaultMinVu) {}
 
 AudioCapture::~AudioCapture() { stop(); }
 
@@ -167,11 +164,12 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     // Stop current capture
     stop();
 
-    // Reset ballistics
-    ballisticsL_.reset(kAudioFloorVu);
-    ballisticsR_.reset(kAudioFloorVu);
-    leftVuDb_.store(kAudioFloorVu, std::memory_order_relaxed);
-    rightVuDb_.store(kAudioFloorVu, std::memory_order_relaxed);
+    // Reset ballistics to the active skin's floor
+    const float floorVu = minVu_.load(std::memory_order_relaxed);
+    ballisticsL_.reset(floorVu);
+    ballisticsR_.reset(floorVu);
+    leftVuDb_.store(floorVu, std::memory_order_relaxed);
+    rightVuDb_.store(floorVu, std::memory_order_relaxed);
 
     // NEW: reset DSP state (era o motivo do click na troca)
     dspState_ = VuAudioDspState{};
@@ -224,6 +222,15 @@ double AudioCapture::referenceDbfs() const { return options_.referenceDbfs; }
 void AudioCapture::setReferenceDbfs(double value) {
     options_.referenceDbfs = value;
     options_.referenceDbfsOverride = true;
+}
+
+void AudioCapture::setVuRange(float minVu, float maxVu) {
+    // Guard against a malformed skin (MinLevel >= MaxLevel): std::clamp
+    // with lo > hi is undefined. Keep the previous range instead.
+    if (!(minVu < maxVu))
+        return;
+    minVu_.store(minVu, std::memory_order_relaxed);
+    maxVu_.store(maxVu, std::memory_order_relaxed);
 }
 
 float AudioCapture::leftVuDb() const { return leftVuDb_.load(std::memory_order_relaxed); }
@@ -506,8 +513,9 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
     ref.referenceDbfsOverride = self->options_.referenceDbfsOverride;
     ref.deviceType = self->options_.deviceType;
 
-    float vuL = kAudioFloorVu;
-    float vuR = kAudioFloorVu;
+    const float floorVu = self->minVu_.load(std::memory_order_relaxed);
+    float vuL = floorVu;
+    float vuR = floorVu;
     processInterleavedFloatAudioToVuDb(data,
                                         frames,
                                         channels,
@@ -516,8 +524,8 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
                                         self->ballisticsL_,
                                         self->ballisticsR_,
                                         self->dspState_,
-                                        kAudioFloorVu,
-                                        kAudioCeilingVu,
+                                        floorVu,
+                                        self->maxVu_.load(std::memory_order_relaxed),
                                         vuL,
                                         vuR);
 
