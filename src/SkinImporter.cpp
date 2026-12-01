@@ -75,6 +75,75 @@ bool isSafeZipEntryPath(const QString& entryName) {
     return true;
 }
 
+bool setError(QString* errorOut, const QString& message) {
+    if (errorOut)
+        *errorOut = message;
+    return false;
+}
+
+bool mkpathOrError(const QString& path, QString* errorOut) {
+    if (QDir().mkpath(path))
+        return true;
+    return setError(errorOut, QStringLiteral("Failed to create directory: %1").arg(path));
+}
+
+bool extractEntryToFile(zip_t* za, zip_uint64_t index, const QString& entryName, const QString& outPath,
+                        QString* errorOut) {
+    zip_file_t* zf = zip_fopen_index(za, index, 0);
+    if (!zf)
+        return setError(errorOut, QStringLiteral("Failed to open ZIP entry: %1").arg(entryName));
+
+    QFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        zip_fclose(zf);
+        return setError(errorOut, QStringLiteral("Failed to write file: %1").arg(outPath));
+    }
+
+    char buf[64 * 1024];
+    while (true) {
+        const zip_int64_t bytes = zip_fread(zf, buf, sizeof(buf));
+        if (bytes < 0) {
+            zip_fclose(zf);
+            return setError(errorOut, QStringLiteral("Failed reading ZIP entry: %1").arg(entryName));
+        }
+        if (bytes == 0)
+            break;
+
+        if (out.write(buf, bytes) != bytes) {
+            zip_fclose(zf);
+            return setError(errorOut, QStringLiteral("Short write: %1").arg(outPath));
+        }
+    }
+
+    zip_fclose(zf);
+    return true;
+}
+
+// Extrai uma entrada. Retorna true para entrada ignorada (stat falhou ou nome vazio).
+bool extractEntry(zip_t* za, zip_uint64_t index, const QDir& destDir, QString* errorOut) {
+    zip_stat_t st;
+    if (zip_stat_index(za, index, 0, &st) != 0)
+        return true;
+
+    const QString entryName = QString::fromUtf8(st.name ? st.name : "");
+    if (entryName.isEmpty())
+        return true;
+
+    if (!isSafeZipEntryPath(entryName))
+        return setError(errorOut, QStringLiteral("Unsafe ZIP entry path: %1").arg(entryName));
+
+    const QString outPath = destDir.filePath(entryName);
+    if (entryName.endsWith('/'))
+        return mkpathOrError(outPath, errorOut);
+
+    const QFileInfo outFi(outPath);
+    const QDir parentDir = outFi.dir();
+    if (!parentDir.exists() && !mkpathOrError(parentDir.absolutePath(), errorOut))
+        return false;
+
+    return extractEntryToFile(za, index, entryName, outPath, errorOut);
+}
+
 class ZipReader {
   public:
     static bool extractAll(const QString& zipFilePath, const QDir& destDir, QString* errorOut) {
@@ -101,83 +170,10 @@ class ZipReader {
 
         const zip_int64_t n = zip_get_num_entries(za, 0);
         for (zip_uint64_t i = 0; i < static_cast<zip_uint64_t>(n); ++i) {
-            zip_stat_t st;
-            if (zip_stat_index(za, i, 0, &st) != 0)
-                continue;
-
-            const QString entryName = QString::fromUtf8(st.name ? st.name : "");
-            if (entryName.isEmpty())
-                continue;
-
-            if (!isSafeZipEntryPath(entryName)) {
-                if (errorOut)
-                    *errorOut = QStringLiteral("Unsafe ZIP entry path: %1").arg(entryName);
+            if (!extractEntry(za, i, destDir, errorOut)) {
                 zip_close(za);
                 return false;
             }
-
-            const QString outPath = destDir.filePath(entryName);
-            if (entryName.endsWith('/')) {
-                if (!QDir().mkpath(outPath)) {
-                    if (errorOut)
-                        *errorOut = QStringLiteral("Failed to create directory: %1").arg(outPath);
-                    zip_close(za);
-                    return false;
-                }
-                continue;
-            }
-
-            const QFileInfo outFi(outPath);
-            QDir parentDir = outFi.dir();
-            if (!parentDir.exists()) {
-                if (!QDir().mkpath(parentDir.absolutePath())) {
-                    if (errorOut)
-                        *errorOut = QStringLiteral("Failed to create directory: %1").arg(parentDir.absolutePath());
-                    zip_close(za);
-                    return false;
-                }
-            }
-
-            zip_file_t* zf = zip_fopen_index(za, i, 0);
-            if (!zf) {
-                if (errorOut)
-                    *errorOut = QStringLiteral("Failed to open ZIP entry: %1").arg(entryName);
-                zip_close(za);
-                return false;
-            }
-
-            QFile out(outPath);
-            if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                zip_fclose(zf);
-                if (errorOut)
-                    *errorOut = QStringLiteral("Failed to write file: %1").arg(outPath);
-                zip_close(za);
-                return false;
-            }
-
-            char buf[64 * 1024];
-            while (true) {
-                const zip_int64_t bytes = zip_fread(zf, buf, sizeof(buf));
-                if (bytes < 0) {
-                    zip_fclose(zf);
-                    if (errorOut)
-                        *errorOut = QStringLiteral("Failed reading ZIP entry: %1").arg(entryName);
-                    zip_close(za);
-                    return false;
-                }
-                if (bytes == 0)
-                    break;
-
-                if (out.write(buf, bytes) != bytes) {
-                    zip_fclose(zf);
-                    if (errorOut)
-                        *errorOut = QStringLiteral("Short write: %1").arg(outPath);
-                    zip_close(za);
-                    return false;
-                }
-            }
-
-            zip_fclose(zf);
         }
 
         zip_close(za);
@@ -310,6 +306,150 @@ QJsonObject meterJson(const QString& face, const QString& needle, const QString&
     return o;
 }
 
+struct SkinAssets {
+    bool isStereo = false;
+    QString s0, s1, s2;
+    QString l0, l1, l2;
+    QString r0, r1, r2;
+};
+
+bool resolveSkinAssets(const QMap<QString, QString>& fileMap, SkinAssets* out) {
+    auto require = [&](const QString& key, QString* dest) -> bool {
+        const auto it = fileMap.constFind(key);
+        if (it == fileMap.constEnd())
+            return false;
+        *dest = it.value();
+        return true;
+    };
+
+    const bool hasSingle = require(QStringLiteral("0.png"), &out->s0) &&
+                           require(QStringLiteral("1.png"), &out->s1) &&
+                           require(QStringLiteral("2.png"), &out->s2);
+
+    const bool hasStereo = require(QStringLiteral("l_0.png"), &out->l0) &&
+                           require(QStringLiteral("l_1.png"), &out->l1) &&
+                           require(QStringLiteral("l_2.png"), &out->l2) &&
+                           require(QStringLiteral("r_0.png"), &out->r0) &&
+                           require(QStringLiteral("r_1.png"), &out->r1) &&
+                           require(QStringLiteral("r_2.png"), &out->r2);
+
+    out->isStereo = hasStereo;
+    return hasStereo || hasSingle;
+}
+
+struct MeterSet {
+    VUMeterCalibration singleCalib, leftCalib, rightCalib;
+    VUMeterScaleTable singleTable, leftTable, rightTable;
+};
+
+MeterSet parseMeterSet(QSettings& ini, bool isStereo, QStringList* warnings) {
+    MeterSet m;
+    if (isStereo) {
+        m.leftCalib = parseCalibrationGroup(ini, QStringLiteral("VU_L"), warnings);
+        m.rightCalib = parseCalibrationGroup(ini, QStringLiteral("VU_R"), warnings);
+        m.singleCalib = m.leftCalib;
+        m.leftTable = buildScaleTableFromIni(ini, QStringLiteral("VU_L"), m.leftCalib);
+        m.rightTable = buildScaleTableFromIni(ini, QStringLiteral("VU_R"), m.rightCalib);
+        m.singleTable = m.leftTable;
+    } else {
+        m.singleCalib = parseCalibrationGroup(ini, QStringLiteral("VU"), warnings);
+        m.leftCalib = m.singleCalib;
+        m.rightCalib = m.singleCalib;
+        m.singleTable = buildScaleTableFromIni(ini, QStringLiteral("VU"), m.singleCalib);
+        m.leftTable = m.singleTable;
+        m.rightTable = m.singleTable;
+    }
+    return m;
+}
+
+bool prepareSkinDir(const QString& baseName, QDir* skinDirOut, QString* finalNameOut, QString* errorOut) {
+    const QString skinsRootPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/skins");
+
+    QDir skinsRoot(skinsRootPath);
+    if (!skinsRoot.exists() && !QDir().mkpath(skinsRoot.absolutePath())) {
+        *errorOut = QStringLiteral("Failed to create skins directory: %1").arg(skinsRoot.absolutePath());
+        return false;
+    }
+
+    QString finalDirName = baseName;
+    for (int i = 2; skinsRoot.exists(finalDirName); ++i) {
+        finalDirName = QStringLiteral("%1-%2").arg(baseName).arg(i);
+    }
+
+    const QString skinDirPath = skinsRoot.filePath(finalDirName);
+    if (!QDir().mkpath(skinDirPath)) {
+        *errorOut = QStringLiteral("Failed to create skin directory: %1").arg(skinDirPath);
+        return false;
+    }
+
+    QDir skinDir(skinDirPath);
+    if (!QDir().mkpath(skinDir.filePath(QStringLiteral("single"))) ||
+        !QDir().mkpath(skinDir.filePath(QStringLiteral("stereo/left"))) ||
+        !QDir().mkpath(skinDir.filePath(QStringLiteral("stereo/right")))) {
+        *errorOut = QStringLiteral("Failed to create skin subdirectories");
+        return false;
+    }
+
+    *skinDirOut = skinDir;
+    *finalNameOut = finalDirName;
+    return true;
+}
+
+bool copyMeterAssets(const QDir& srcRoot, const QString& face, const QString& needle, const QString& cap,
+                     const QString& destDir, QString* errorOut) {
+    return tryCopyFile(srcRoot.filePath(face), QDir(destDir).filePath(QStringLiteral("face.png")), errorOut) &&
+           tryCopyFile(srcRoot.filePath(needle), QDir(destDir).filePath(QStringLiteral("needle.png")), errorOut) &&
+           tryCopyFile(srcRoot.filePath(cap), QDir(destDir).filePath(QStringLiteral("cap.png")), errorOut);
+}
+
+bool copySkinAssets(const QDir& aimpRoot, const SkinAssets& a, const QString& singleDir,
+                    const QString& leftDir, const QString& rightDir, QString* errorOut) {
+    if (a.isStereo) {
+        return copyMeterAssets(aimpRoot, a.l0, a.l1, a.l2, leftDir, errorOut) &&
+               copyMeterAssets(aimpRoot, a.r0, a.r1, a.r2, rightDir, errorOut) &&
+               copyMeterAssets(aimpRoot, a.l0, a.l1, a.l2, singleDir, errorOut);
+    }
+    return copyMeterAssets(aimpRoot, a.s0, a.s1, a.s2, singleDir, errorOut) &&
+           copyMeterAssets(aimpRoot, a.s0, a.s1, a.s2, leftDir, errorOut) &&
+           copyMeterAssets(aimpRoot, a.s0, a.s1, a.s2, rightDir, errorOut);
+}
+
+QJsonObject buildSkinJson(const QString& name, bool isStereo, const QString& importedFrom, const MeterSet& m) {
+    QJsonObject meters;
+    meters.insert(QStringLiteral("single"),
+                  meterJson(QStringLiteral("single/face.png"), QStringLiteral("single/needle.png"),
+                            QStringLiteral("single/cap.png"), m.singleCalib, m.singleTable));
+
+    QJsonObject stereo;
+    stereo.insert(QStringLiteral("left"),
+                  meterJson(QStringLiteral("stereo/left/face.png"), QStringLiteral("stereo/left/needle.png"),
+                            QStringLiteral("stereo/left/cap.png"), m.leftCalib, m.leftTable));
+    stereo.insert(QStringLiteral("right"),
+                  meterJson(QStringLiteral("stereo/right/face.png"), QStringLiteral("stereo/right/needle.png"),
+                            QStringLiteral("stereo/right/cap.png"), m.rightCalib, m.rightTable));
+    meters.insert(QStringLiteral("stereo"), stereo);
+
+    QJsonObject root;
+    root.insert(QStringLiteral("schemaVersion"), 1);
+    root.insert(QStringLiteral("name"), name);
+    root.insert(QStringLiteral("type"), isStereo ? QStringLiteral("stereo") : QStringLiteral("single"));
+    root.insert(QStringLiteral("meters"), meters);
+    root.insert(QStringLiteral("importedFrom"), importedFrom);
+    return root;
+}
+
+bool writeSkinJson(const QDir& skinDir, const QJsonObject& root, QString* errorOut) {
+    QFile jsonFile(skinDir.filePath(QStringLiteral("skin.json")));
+    if (!jsonFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        *errorOut = QStringLiteral("Failed to write skin.json");
+        return false;
+    }
+    jsonFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    jsonFile.close();
+    return true;
+}
+
 } // namespace
 
 SkinImporter::ImportResult SkinImporter::importAimpZip(const QString& zipFilePath) const {
@@ -338,190 +478,48 @@ SkinImporter::ImportResult SkinImporter::importAimpZip(const QString& zipFilePat
     }
 #endif
 
-    const QDir extractedRoot(tmp.path());
-    const QDir aimpRoot = findAimpRootDir(extractedRoot);
+    const QDir aimpRoot = findAimpRootDir(QDir(tmp.path()));
     const QMap<QString, QString> fileMap = lowerNameToActualFile(aimpRoot);
 
-    auto requireFile = [&](const QString& nameLower, QString* actualOut) -> bool {
-        const auto it = fileMap.constFind(nameLower);
-        if (it == fileMap.constEnd())
-            return false;
-        if (actualOut)
-            *actualOut = it.value();
-        return true;
-    };
-
-    QString iniActual;
-    if (!requireFile(QStringLiteral("skin.ini"), &iniActual)) {
+    const auto iniIt = fileMap.constFind(QStringLiteral("skin.ini"));
+    if (iniIt == fileMap.constEnd()) {
         result.error = QStringLiteral("skin.ini not found in ZIP");
         return result;
     }
 
-    bool isStereo = false;
-    QString s0, s1, s2;
-    QString l0, l1, l2;
-    QString r0, r1, r2;
-
-    const bool hasSingle = requireFile(QStringLiteral("0.png"), &s0) &&
-                           requireFile(QStringLiteral("1.png"), &s1) &&
-                           requireFile(QStringLiteral("2.png"), &s2);
-
-    const bool hasStereo = requireFile(QStringLiteral("l_0.png"), &l0) &&
-                           requireFile(QStringLiteral("l_1.png"), &l1) &&
-                           requireFile(QStringLiteral("l_2.png"), &l2) &&
-                           requireFile(QStringLiteral("r_0.png"), &r0) &&
-                           requireFile(QStringLiteral("r_1.png"), &r1) &&
-                           requireFile(QStringLiteral("r_2.png"), &r2);
-
-    if (hasStereo) {
-        isStereo = true;
-    } else if (hasSingle) {
-        isStereo = false;
-    } else {
+    SkinAssets assets;
+    if (!resolveSkinAssets(fileMap, &assets)) {
         result.error = QStringLiteral("ZIP does not contain expected AIMP assets (0/1/2.png or L_*/R_* set)");
         return result;
     }
 
-    const QString iniPath = aimpRoot.filePath(iniActual);
-    QSettings ini(iniPath, QSettings::IniFormat);
+    QSettings ini(aimpRoot.filePath(iniIt.value()), QSettings::IniFormat);
+    const MeterSet meters = parseMeterSet(ini, assets.isStereo, &result.warnings);
 
-    VUMeterCalibration singleCalib;
-    VUMeterCalibration leftCalib;
-    VUMeterCalibration rightCalib;
-
-    if (isStereo) {
-        leftCalib = parseCalibrationGroup(ini, QStringLiteral("VU_L"), &result.warnings);
-        rightCalib = parseCalibrationGroup(ini, QStringLiteral("VU_R"), &result.warnings);
-        singleCalib = leftCalib;
-    } else {
-        singleCalib = parseCalibrationGroup(ini, QStringLiteral("VU"), &result.warnings);
-        leftCalib = singleCalib;
-        rightCalib = singleCalib;
-    }
-
-    VUMeterScaleTable singleTable;
-    VUMeterScaleTable leftTable;
-    VUMeterScaleTable rightTable;
-
-    if (isStereo) {
-        leftTable = buildScaleTableFromIni(ini, QStringLiteral("VU_L"), leftCalib);
-        rightTable = buildScaleTableFromIni(ini, QStringLiteral("VU_R"), rightCalib);
-        singleTable = leftTable;
-    } else {
-        singleTable = buildScaleTableFromIni(ini, QStringLiteral("VU"), singleCalib);
-        leftTable = singleTable;
-        rightTable = singleTable;
-    }
-
-    const QString baseName = sanitizedDirName(zipInfo.completeBaseName());
-    const QString skinsRootPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/skins");
-
-    QDir skinsRoot(skinsRootPath);
-    if (!skinsRoot.exists()) {
-        if (!QDir().mkpath(skinsRoot.absolutePath())) {
-            result.error = QStringLiteral("Failed to create skins directory: %1").arg(skinsRoot.absolutePath());
-            return result;
-        }
-    }
-
-    QString finalDirName = baseName;
-    for (int i = 2; skinsRoot.exists(finalDirName); ++i) {
-        finalDirName = QStringLiteral("%1-%2").arg(baseName).arg(i);
-    }
-
-    const QString skinDirPath = skinsRoot.filePath(finalDirName);
-    QDir skinDir(skinDirPath);
-    if (!QDir().mkpath(skinDirPath)) {
-        result.error = QStringLiteral("Failed to create skin directory: %1").arg(skinDirPath);
-        return result;
-    }
-
-    const QString singleDir = skinDir.filePath(QStringLiteral("single"));
-    const QString stereoLeftDir = skinDir.filePath(QStringLiteral("stereo/left"));
-    const QString stereoRightDir = skinDir.filePath(QStringLiteral("stereo/right"));
-
-    if (!QDir().mkpath(singleDir) || !QDir().mkpath(stereoLeftDir) || !QDir().mkpath(stereoRightDir)) {
-        result.error = QStringLiteral("Failed to create skin subdirectories");
+    QDir skinDir;
+    QString finalDirName;
+    QString dirError;
+    if (!prepareSkinDir(sanitizedDirName(zipInfo.completeBaseName()), &skinDir, &finalDirName, &dirError)) {
+        result.error = dirError;
         return result;
     }
 
     QString copyError;
-
-    auto copySingleFrom = [&](const QString& faceName, const QString& needleName, const QString& capName) -> bool {
-        if (!tryCopyFile(aimpRoot.filePath(faceName), QDir(singleDir).filePath(QStringLiteral("face.png")), &copyError))
-            return false;
-        if (!tryCopyFile(aimpRoot.filePath(needleName), QDir(singleDir).filePath(QStringLiteral("needle.png")), &copyError))
-            return false;
-        if (!tryCopyFile(aimpRoot.filePath(capName), QDir(singleDir).filePath(QStringLiteral("cap.png")), &copyError))
-            return false;
-        return true;
-    };
-
-    auto copyStereoSide = [&](const QString& faceName, const QString& needleName, const QString& capName, const QString& sideDir) -> bool {
-        if (!tryCopyFile(aimpRoot.filePath(faceName), QDir(sideDir).filePath(QStringLiteral("face.png")), &copyError))
-            return false;
-        if (!tryCopyFile(aimpRoot.filePath(needleName), QDir(sideDir).filePath(QStringLiteral("needle.png")), &copyError))
-            return false;
-        if (!tryCopyFile(aimpRoot.filePath(capName), QDir(sideDir).filePath(QStringLiteral("cap.png")), &copyError))
-            return false;
-        return true;
-    };
-
-    if (isStereo) {
-        if (!copyStereoSide(l0, l1, l2, stereoLeftDir) || !copyStereoSide(r0, r1, r2, stereoRightDir)) {
-            result.error = copyError;
-            return result;
-        }
-        if (!copySingleFrom(l0, l1, l2)) {
-            result.error = copyError;
-            return result;
-        }
-    } else {
-        if (!copySingleFrom(s0, s1, s2)) {
-            result.error = copyError;
-            return result;
-        }
-        if (!copyStereoSide(s0, s1, s2, stereoLeftDir) || !copyStereoSide(s0, s1, s2, stereoRightDir)) {
-            result.error = copyError;
-            return result;
-        }
-    }
-
-    QJsonObject meters;
-
-    meters.insert(QStringLiteral("single"),
-                  meterJson(QStringLiteral("single/face.png"), QStringLiteral("single/needle.png"), QStringLiteral("single/cap.png"),
-                           singleCalib, singleTable));
-
-    QJsonObject stereo;
-    stereo.insert(QStringLiteral("left"),
-                  meterJson(QStringLiteral("stereo/left/face.png"), QStringLiteral("stereo/left/needle.png"), QStringLiteral("stereo/left/cap.png"),
-                           leftCalib, leftTable));
-    stereo.insert(QStringLiteral("right"),
-                  meterJson(QStringLiteral("stereo/right/face.png"), QStringLiteral("stereo/right/needle.png"), QStringLiteral("stereo/right/cap.png"),
-                           rightCalib, rightTable));
-    meters.insert(QStringLiteral("stereo"), stereo);
-
-    QJsonObject root;
-    root.insert(QStringLiteral("schemaVersion"), 1);
-    root.insert(QStringLiteral("name"), finalDirName);
-    root.insert(QStringLiteral("type"), isStereo ? QStringLiteral("stereo") : QStringLiteral("single"));
-    root.insert(QStringLiteral("meters"), meters);
-    root.insert(QStringLiteral("importedFrom"), zipInfo.fileName());
-
-    const QString jsonPath = skinDir.filePath(QStringLiteral("skin.json"));
-    QFile jsonFile(jsonPath);
-    if (!jsonFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        result.error = QStringLiteral("Failed to write skin.json");
+    const bool copied = copySkinAssets(aimpRoot, assets, skinDir.filePath(QStringLiteral("single")),
+                                       skinDir.filePath(QStringLiteral("stereo/left")),
+                                       skinDir.filePath(QStringLiteral("stereo/right")), &copyError);
+    if (!copied) {
+        result.error = copyError;
         return result;
     }
 
-    const QJsonDocument doc(root);
-    jsonFile.write(doc.toJson(QJsonDocument::Indented));
-    jsonFile.close();
+    if (!writeSkinJson(skinDir, buildSkinJson(finalDirName, assets.isStereo, zipInfo.fileName(), meters),
+                       &result.error)) {
+        return result;
+    }
 
     result.ok = true;
     result.skinName = finalDirName;
-    result.skinDir = skinDirPath;
+    result.skinDir = skinDir.absolutePath();
     return result;
 }

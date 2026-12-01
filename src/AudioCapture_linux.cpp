@@ -3,14 +3,75 @@
 #include "AudioCapture.h"
 #include "VuAudioDsp.h"
 
+#include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <thread>
+#include <vector>
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QPair>
 #include <pulse/pulseaudio.h>
 
-static constexpr float kAudioFloorVu = -96.0f;
-static constexpr float kAudioCeilingVu = 6.0f;
+static constexpr float kAudioFloorVu = -22.0f;
+static constexpr float kAudioCeilingVu = 3.0f;
+
+namespace {
+
+// The stream is opened with the device's native sample spec so PulseAudio
+// never has to insert a converter for our capture. That converter used to
+// reconfigure the sink graph on attach and cut the phase of whatever was
+// playing. The DSP stays float-only: convert here instead.
+bool isSupportedCaptureFormat(pa_sample_format_t format) {
+    switch (format) {
+    case PA_SAMPLE_FLOAT32LE:
+    case PA_SAMPLE_S32LE:
+    case PA_SAMPLE_S24LE:
+    case PA_SAMPLE_S16LE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void convertCaptureToFloat(pa_sample_format_t format, const void* src, float* dst, size_t samples) {
+    switch (format) {
+    case PA_SAMPLE_FLOAT32LE:
+        std::memcpy(dst, src, samples * sizeof(float));
+        break;
+    case PA_SAMPLE_S32LE: {
+        const auto* in = static_cast<const int32_t*>(src);
+        for (size_t i = 0; i < samples; ++i) {
+            dst[i] = static_cast<float>(in[i]) / 2147483648.0f;
+        }
+        break;
+    }
+    case PA_SAMPLE_S24LE: {
+        const auto* in = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < samples; ++i) {
+            int32_t v = static_cast<int32_t>(in[i * 3]) | (static_cast<int32_t>(in[i * 3 + 1]) << 8)
+                        | (static_cast<int32_t>(in[i * 3 + 2]) << 16);
+            if (v & 0x800000) {
+                v -= 0x1000000; // sign-extend 24 -> 32 bits
+            }
+            dst[i] = static_cast<float>(v) / 8388608.0f;
+        }
+        break;
+    }
+    case PA_SAMPLE_S16LE: {
+        const auto* in = static_cast<const int16_t*>(src);
+        for (size_t i = 0; i < samples; ++i) {
+            dst[i] = static_cast<float>(in[i]) / 32768.0f;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+} // namespace
 
 AudioCapture::AudioCapture(const Options& options, QObject* parent)
     : QObject(parent), options_(options), currentDeviceUID_(options.deviceName), ballisticsL_(kAudioFloorVu),
@@ -60,6 +121,7 @@ bool AudioCapture::start(QString* errorOut) {
     }
 
     // Start the PulseAudio mainloop in a separate thread, but with simple synchronization
+    streamState_.store(0, std::memory_order_relaxed);
     thread_ = std::thread([this]() {
         int ret = 0;
         pa_mainloop_run(mainloop_, &ret);
@@ -98,6 +160,7 @@ void AudioCapture::stop() {
         pa_mainloop_free(mainloop_);
         mainloop_ = nullptr;
     }
+    streamState_.store(0, std::memory_order_relaxed);
 }
 
 bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
@@ -110,18 +173,48 @@ bool AudioCapture::switchDevice(const QString& deviceUID, QString* errorOut) {
     leftVuDb_.store(kAudioFloorVu, std::memory_order_relaxed);
     rightVuDb_.store(kAudioFloorVu, std::memory_order_relaxed);
 
-    // Update options with new device
+    // NEW: reset DSP state (era o motivo do click na troca)
+    dspState_ = VuAudioDspState{};
+    floatBuffer_.clear();
+
+    // Update options with new device. Entries come from the source list:
+    // names ending in ".monitor" are sink monitors (system output),
+    // anything else is a live input such as a microphone. The type drives
+    // DSP calibration; the capture lookup itself always uses the source.
     options_.deviceName = deviceUID;
+    options_.deviceType = deviceUID.endsWith(QLatin1String(".monitor")) ? 0 : 1;
 
-    // Restart with new device
-    bool success = start(errorOut);
-
-    if (success) {
-        currentDeviceUID_ = deviceUID;
-        emit deviceChanged(deviceUID);
+    if (!start(errorOut)) {
+        return false;
     }
 
-    return success;
+    // Stream setup runs asynchronously on the PA thread. Wait for it so a
+    // true return means a live recording stream, not just a running context.
+    constexpr int kStreamSetupTimeoutMs = 2000;
+    int state = 0;
+    QElapsedTimer waitTimer;
+    waitTimer.start();
+    while (waitTimer.elapsed() < kStreamSetupTimeoutMs) {
+        state = streamState_.load(std::memory_order_acquire);
+        if (state != 0)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    if (state != 1) {
+        stop();
+        if (errorOut) {
+            *errorOut = (state == 2 && !lastErrorMessage_.isEmpty())
+                            ? lastErrorMessage_
+                            : QStringLiteral("Timed out waiting for PulseAudio stream");
+        }
+        return false;
+    }
+
+    currentDeviceUID_ = deviceUID;
+    emit deviceChanged(deviceUID);
+
+    return true;
 }
 
 QString AudioCapture::currentDeviceUID() const { return currentDeviceUID_; }
@@ -363,26 +456,51 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
     auto* self = static_cast<AudioCapture*>(userdata);
     const void* p = nullptr;
 
-    if (pa_stream_peek(s, &p, &length) < 0 || !p || length == 0) {
-        return;
-    }
+ if (pa_stream_peek(s, &p, &length) < 0) {
+    return;
+ }
+ if (!p) {                    // hole: precisa consumir
+    pa_stream_drop(s);
+    return;
+ }
+ if (length == 0) {
+    pa_stream_drop(s);
+    return;
+ }
 
-    const float* data = static_cast<const float*>(p);
     const pa_sample_spec* ss = pa_stream_get_sample_spec(s);
     if (!ss || ss->channels < 1) {
         pa_stream_drop(s);
         return;
     }
 
+    if (!isSupportedCaptureFormat(ss->format)) {
+        const QString message =
+            QStringLiteral("Unsupported capture sample format: %1")
+                .arg(QString::fromUtf8(pa_sample_format_to_string(ss->format)));
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        // Teardown from the caller thread would join this one; disconnect
+        // the stream here instead and let stop() finish the cleanup.
+        pa_stream_disconnect(s);
+        return;
+    }
+
     const unsigned int channels = ss->channels;
-    const unsigned int samples = static_cast<unsigned int>(length / sizeof(float));
-    const unsigned int frames = samples / channels;
+    const size_t sampleCount = length / pa_sample_size(ss);
+    const unsigned int frames = static_cast<unsigned int>(sampleCount / channels);
     if (frames == 0) {
         pa_stream_drop(s);
         return;
     }
 
-    static VuAudioDspState dspState;
+    // Read callbacks for a stream all run on the PulseAudio mainloop thread,
+    // so one buffer is enough.
+    self->floatBuffer_.resize(sampleCount);
+    convertCaptureToFloat(ss->format, p, self->floatBuffer_.data(), sampleCount);
+    const float* data = self->floatBuffer_.data();
+
     VuReferenceOptions ref;
     ref.referenceDbfs = self->options_.referenceDbfs;
     ref.referenceDbfsOverride = self->options_.referenceDbfsOverride;
@@ -397,7 +515,7 @@ void AudioCapture::stream_read_callback(pa_stream* s, size_t length, void* userd
                                         ref,
                                         self->ballisticsL_,
                                         self->ballisticsR_,
-                                        dspState,
+                                        self->dspState_,
                                         kAudioFloorVu,
                                         kAudioCeilingVu,
                                         vuL,
@@ -414,10 +532,14 @@ void AudioCapture::stream_state_callback(pa_stream* s, void* userdata) {
 
     switch (pa_stream_get_state(s)) {
     case PA_STREAM_READY: {
+        self->streamState_.store(1, std::memory_order_release);
         break;
     }
     case PA_STREAM_FAILED: {
-        emit self->errorOccurred(QStringLiteral("PulseAudio stream failed"));
+        const QString message = QStringLiteral("PulseAudio stream failed");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
         break;
     }
     default:
@@ -429,70 +551,144 @@ void AudioCapture::sink_info_callback(pa_context* c, const pa_sink_info* si, int
     (void)c;
     auto* self = static_cast<AudioCapture*>(userdata);
 
-    if (is_last < 0 || !si) {
-        emit self->errorOccurred(QStringLiteral("Failed to get sink info"));
-        return;
-    }
-
+    // Final call of the operation carries a NULL info and is_last = 1.
+    // That is completion, not an error.
     if (is_last > 0) {
         return;
     }
+    if (is_last < 0 || !si) {
+        const QString message = QStringLiteral("Failed to get sink info");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        return;
+    }
 
-    pa_sample_spec nss = si->sample_spec;
-    nss.format = PA_SAMPLE_FLOAT32;
+    // One target device, one stream. Ignore any extra sink info callbacks.
+    if (self->stream_) {
+        return;
+    }
 
-    pa_proplist* props = pa_proplist_new();
-    pa_proplist_sets(props, PA_PROP_FILTER_APPLY, "echo-cancel noise-suppression=0 aec=0 agc=0");
+    // Native sample spec: asking for float32 on an s32le monitor makes the
+    // server insert a converter, and that reconfiguration can cut the phase
+    // of audio already playing (audible click). stream_read_callback converts.
+    pa_sample_spec nss = si->sample_spec; (void)nss;
 
-    self->stream_ = pa_stream_new_with_proplist(self->context_, "VU Meter Capture", &nss, &si->channel_map, props);
+    self->stream_ = pa_stream_new(self->context_, "VU Meter Capture", &nss, &si->channel_map);
 
-    pa_proplist_free(props);
+    if (!self->stream_) {
+        const QString message = QStringLiteral("Failed to create PulseAudio stream");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        return;
+    }
     pa_stream_set_state_callback(self->stream_, &AudioCapture::stream_state_callback, self);
     pa_stream_set_read_callback(self->stream_, &AudioCapture::stream_read_callback, self);
 
     pa_buffer_attr attr;
-    attr.maxlength = (uint32_t)-1;
-    attr.tlength = (uint32_t)-1;
-    attr.prebuf = (uint32_t)-1;
-    attr.minreq = (uint32_t)-1;
-    attr.fragsize = self->options_.sampleRate / 100; // ~10 ms
+    
+    attr.tlength   = (uint32_t)-1;
+    attr.prebuf    = (uint32_t)-1;
+    attr.minreq    = (uint32_t)-1; 
+    // ~100 ms. Requesting a small fragment makes the server shrink the
+    // device quantum, and that reconfiguration cuts the phase of anything
+    // already playing (audible click). Small requests clicked in tests;
+    // this size did not.
+    attr.fragsize = 1024 * pa_sample_size(&si->sample_spec);
+    attr.maxlength = 8192 * pa_sample_size(&si->sample_spec);
 
-    pa_stream_connect_record(self->stream_, si->monitor_source_name, &attr, PA_STREAM_ADJUST_LATENCY);
+    if (pa_stream_connect_record(self->stream_, si->monitor_source_name, &attr, PA_STREAM_NOFLAGS) < 0) {
+        const QString message = QStringLiteral("Failed to connect to sink monitor");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+    }
 }
 
 void AudioCapture::source_info_callback(pa_context* c, const pa_source_info* si, int is_last, void* userdata) {
     (void)c;
     auto* self = static_cast<AudioCapture*>(userdata);
 
-    if (is_last < 0 || !si) {
-        emit self->errorOccurred(QStringLiteral("Failed to get source info"));
-        return;
-    }
-
+    // Final call of the operation carries a NULL info and is_last = 1.
+    // That is completion, not an error.
     if (is_last > 0) {
         return;
     }
+    if (is_last < 0 || !si) {
+        const QString message = QStringLiteral("Failed to get source info");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        return;
+    }
 
-    pa_sample_spec nss = si->sample_spec;
-    nss.format = PA_SAMPLE_FLOAT32;
+    // One target device, one stream. Ignore any extra source info callbacks.
+    if (self->stream_) {
+        return;
+    }
 
-    pa_proplist* props = pa_proplist_new();
-    pa_proplist_sets(props, PA_PROP_FILTER_APPLY, "echo-cancel noise-suppression=0 aec=0 agc=0");
+    // Same as the sink path: keep the native spec (a mic usually reports
+    // s16le/s32le) and let stream_read_callback convert to float.
+    pa_sample_spec nss = si->sample_spec; (void)nss;
 
-    self->stream_ = pa_stream_new_with_proplist(self->context_, "VU Meter Capture", &nss, &si->channel_map, props);
+    self->stream_ = pa_stream_new(self->context_, "VU Meter Capture", &nss, &si->channel_map);
 
-    pa_proplist_free(props);
+    if (!self->stream_) {
+        const QString message = QStringLiteral("Failed to create PulseAudio stream");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        return;
+    }
     pa_stream_set_state_callback(self->stream_, &AudioCapture::stream_state_callback, self);
     pa_stream_set_read_callback(self->stream_, &AudioCapture::stream_read_callback, self);
 
     pa_buffer_attr attr;
-    attr.maxlength = (uint32_t)-1;
+    attr.maxlength = 8192 * pa_sample_size(&si->sample_spec);
     attr.tlength = (uint32_t)-1;
     attr.prebuf = (uint32_t)-1;
     attr.minreq = (uint32_t)-1;
-    attr.fragsize = self->options_.sampleRate / 100; // ~10 ms
+    attr.fragsize = 1024 * pa_sample_size(&si->sample_spec);
+    // device quantum, and that reconfiguration cuts the phase of anything
+    // already playing (audible click). This size was verified to not click.
 
-    pa_stream_connect_record(self->stream_, si->name, &attr, PA_STREAM_ADJUST_LATENCY);
+    if (pa_stream_connect_record(self->stream_, si->name, &attr, PA_STREAM_NOFLAGS) < 0) {
+        const QString message = QStringLiteral("Failed to connect to source");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+    }
+}
+
+void AudioCapture::server_info_callback(pa_context* c, const pa_server_info* info, void* userdata) {
+    auto* self = static_cast<AudioCapture*>(userdata);
+
+    if (!info) {
+        const QString message = QStringLiteral("Failed to get server info");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        return;
+    }
+
+    const char* name = (self->options_.deviceType == 1) ? info->default_source_name : info->default_sink_name;
+    if (!name) {
+        const QString message = QStringLiteral("No default audio device found");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
+        return;
+    }
+
+    pa_operation* op = nullptr;
+    if (self->options_.deviceType == 1) {
+        op = pa_context_get_source_info_by_name(c, name, &AudioCapture::source_info_callback, self);
+    } else {
+        op = pa_context_get_sink_info_by_name(c, name, &AudioCapture::sink_info_callback, self);
+    }
+    if (op)
+        pa_operation_unref(op);
 }
 
 void AudioCapture::context_state_callback(pa_context* c, void* userdata) {
@@ -500,27 +696,23 @@ void AudioCapture::context_state_callback(pa_context* c, void* userdata) {
 
     switch (pa_context_get_state(c)) {
     case PA_CONTEXT_READY: {
-        const char* name = nullptr;
-        QByteArray utf8;
-        if (!self->options_.deviceName.isEmpty()) {
-            utf8 = self->options_.deviceName.toUtf8();
-            name = utf8.constData();
-        }
-
         pa_operation* op = nullptr;
-        if (self->options_.deviceType == 1) {
-            // Source (mic)
-            if (name) {
-                op = pa_context_get_source_info_by_name(c, name, &AudioCapture::source_info_callback, self);
-            } else {
-                op = pa_context_get_source_info_list(c, &AudioCapture::source_info_callback, self);
-            }
+        if (self->options_.deviceName.isEmpty()) {
+            // No explicit device: resolve the server default first, then
+            // connect by name. The old list walk created one stream per
+            // device and leaked all but the last.
+            op = pa_context_get_server_info(c, &AudioCapture::server_info_callback, self);
         } else {
-            // Sink monitor (system output)
-            if (name) {
-                op = pa_context_get_sink_info_by_name(c, name, &AudioCapture::sink_info_callback, self);
+            const QByteArray utf8 = self->options_.deviceName.toUtf8();
+            // A monitor source is still a source: connect to it directly.
+            // Only a plain type-0 name is a sink whose monitor we resolve.
+            const bool isSource = self->options_.deviceType == 1
+                                  || self->options_.deviceName.endsWith(QLatin1String(".monitor"));
+            if (isSource) {
+                op = pa_context_get_source_info_by_name(c, utf8.constData(),
+                                                        &AudioCapture::source_info_callback, self);
             } else {
-                op = pa_context_get_sink_info_list(c, &AudioCapture::sink_info_callback, self);
+                op = pa_context_get_sink_info_by_name(c, utf8.constData(), &AudioCapture::sink_info_callback, self);
             }
         }
         if (op)
@@ -528,7 +720,10 @@ void AudioCapture::context_state_callback(pa_context* c, void* userdata) {
         break;
     }
     case PA_CONTEXT_FAILED: {
-        emit self->errorOccurred(QStringLiteral("PulseAudio context failed"));
+        const QString message = QStringLiteral("PulseAudio context failed");
+        self->lastErrorMessage_ = message;
+        self->streamState_.store(2, std::memory_order_release);
+        emit self->errorOccurred(message);
         break;
     }
     default:

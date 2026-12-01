@@ -184,3 +184,15 @@ if(APPLE)
         message(WARNING "macdeployqt not found - Qt frameworks will not be bundled automatically")
     endif()
 endif()
+
+# Teste unitário da Escala
+add_executable(test_scale tests/test_scale.cpp src/VUMeterScale.cpp)
+target_include_directories(test_scale PRIVATE src)
+target_link_libraries(test_scale PRIVATE Qt6::Core)
+
+# Smoke test do importador de skin AIMP
+if(ANALOGVU_HAS_LIBZIP)
+    add_executable(test_skin_import tests/test_skin_import.cpp)
+    target_include_directories(test_skin_import PRIVATE src ${LIBZIP_INCLUDE_DIR})
+    target_link_libraries(test_skin_import PRIVATE Qt6::Core analog_vu_skin_importer ${LIBZIP_LIBRARY})
+endif()

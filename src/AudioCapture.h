@@ -9,6 +9,10 @@
 
 #include "VUBallistics.h"
 
+#include "VuAudioDsp.h"
+
+#include <vector>
+
 #if defined(__APPLE__)
 // Forward declarations for CoreAudio types
 struct AudioQueueBuffer;
@@ -20,6 +24,7 @@ struct pa_context;
 struct pa_stream;
 struct pa_sink_info;
 struct pa_source_info;
+struct pa_server_info;
 #endif
 
 class AudioCapture final : public QObject {
@@ -37,10 +42,10 @@ class AudioCapture final : public QObject {
 
     struct Options final {
         int deviceIndex = -1; // unused in libpulse path, retained for compatibility
-        double referenceDbfs = -18.0;
+        double referenceDbfs = -14.0;
         bool referenceDbfsOverride = false;
         int sampleRate = 48000;
-        unsigned long framesPerBuffer = 512;
+        unsigned long framesPerBuffer = 1024;
 
         // Optional: override device name (sink or source on Linux, device UID on macOS)
         QString deviceName;
@@ -92,6 +97,7 @@ class AudioCapture final : public QObject {
 #else
     // PulseAudio callbacks
     static void context_state_callback(pa_context* c, void* userdata);
+    static void server_info_callback(pa_context* c, const pa_server_info* info, void* userdata);
     static void sink_info_callback(pa_context* c, const pa_sink_info* si, int is_last, void* userdata);
     static void source_info_callback(pa_context* c, const pa_source_info* si, int is_last, void* userdata);
     static void stream_state_callback(pa_stream* s, void* userdata);
@@ -101,6 +107,10 @@ class AudioCapture final : public QObject {
   private:
     Options options_;
     QString currentDeviceUID_;
+
+    // Last async failure message; set on the PA thread before streamState_
+    // flips to failed, read by switchDevice after it observes that flip.
+    QString lastErrorMessage_;
 
     std::atomic<float> leftVuDb_{-22.0f};
     std::atomic<float> rightVuDb_{-22.0f};
@@ -123,6 +133,15 @@ class AudioCapture final : public QObject {
     pa_mainloop* mainloop_ = nullptr;
     pa_context* context_ = nullptr;
     pa_stream* stream_ = nullptr;
+
+    // Async stream setup result: 0 = pending, 1 = ready, 2 = failed.
+    std::atomic<int> streamState_{0};
+
+    // DSP state por instância (mesmo padrão do backend macOS).
+    // Antes eram 'static' dentro do callback, sobreviviam ao switchDevice
+    // e causavam click na troca de dispositivo.
+    VuAudioDspState dspState_;
+    std::vector<float> floatBuffer_;
 #endif
 
     VUBallistics ballisticsL_;

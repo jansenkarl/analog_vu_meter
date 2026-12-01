@@ -1,27 +1,24 @@
 # AnalogVUMeterQt
 
-A cross-platform desktop application that visually replicates a classic analog stereo VU meter (needle-style) using Qt 6 custom painting and native audio APIs.
+Cross-platform desktop app replicating classic analog stereo VU meter (needle) via Qt 6 custom painting + native audio APIs.
 
 ## Features
 
-- Stereo (Left/Right) analog VU meters with a retro hardware aesthetic
-- RMS-based level measurement
-- Classic VU ballistics
-  - vintage hi-fi style attack/decay
-  - slight transient overshoot
-  - subtle needle "life" (very small jitter)
-- Refresh rate ~60 Hz
-- Audio capture runs outside the GUI thread
-- System output monitoring (captures what you hear through speakers)
+- Stereo (L/R) analog VU meters, retro hardware aesthetic
+- RMS level measurement
+- Classic VU ballistics: vintage hi-fi attack/decay, slight transient overshoot, subtle needle jitter
+- ~60 Hz refresh
+- Audio capture off GUI thread
+- System output monitoring (captures what you hear)
 - Microphone input support
 - Import custom meter skins at runtime
-- Cross-platform: Linux (PulseAudio/PipeWire) and macOS (CoreAudio)
+- Linux (PulseAudio/PipeWire) + macOS (CoreAudio)
 
 ## Dependencies
 
-### Common Requirements
+### Common
 
-- C++20 compiler (GCC 11+, Clang 14+, or Apple Clang)
+- C++20 compiler (GCC 11+, Clang 14+, Apple Clang)
 - CMake 3.20+
 - Qt 6 (Widgets)
 - libzip
@@ -33,8 +30,8 @@ A cross-platform desktop application that visually replicates a classic analog s
 
 ### macOS
 
-- CoreAudio framework (included with macOS)
-- AudioToolbox framework (included with macOS)
+- CoreAudio framework (ships with macOS)
+- AudioToolbox framework (ships with macOS)
 - libzip
 
 ## Installation
@@ -130,19 +127,19 @@ open ./build/analog_vu_meter.app
 
 ## macOS System Audio Capture
 
-Unlike Linux, macOS does not provide built-in system audio loopback. To capture system audio on macOS:
+macOS lacks built-in system audio loopback. To capture system audio:
 
 1. **Install BlackHole** (free, open-source):
-   - Download from: https://github.com/ExistentialAudio/BlackHole
-   - Install the 2ch or 16ch version
+   - Download: https://github.com/ExistentialAudio/BlackHole
+   - Install 2ch or 16ch version
 
-2. **Create a Multi-Output Device**:
-   - Open **Audio MIDI Setup** (in /Applications/Utilities/)
-   - Click the **+** button and select "Create Multi-Output Device"
-   - Check both your speakers/headphones AND BlackHole
-   - Set this as your system output in System Settings > Sound
+2. **Create Multi-Output Device**:
+   - Open **Audio MIDI Setup** (/Applications/Utilities/)
+   - Click **+**, select "Create Multi-Output Device"
+   - Check speakers/headphones AND BlackHole
+   - Set as system output in System Settings > Sound
 
-3. **Run the VU meter with BlackHole**:
+3. **Run VU meter with BlackHole**:
    ```bash
    ./build/analog_vu_meter --list-devices  # Find the BlackHole UID
    ./build/analog_vu_meter --device-name "BlackHole2ch_UID"
@@ -150,13 +147,13 @@ Unlike Linux, macOS does not provide built-in system audio loopback. To capture 
 
 ## Calibration / assumptions
 
-- Meter scale is clamped to `[-22, +3]` VU for display
-- Default reference is mode-dependent:
+- Meter scale clamped to `[-22, +3]` VU for display
+- Default reference mode-dependent:
   - system output (sink monitor): `-14 dBFS` for `0 VU`
   - microphone input: `0 dBFS` for `0 VU`
-- The scale spacing is manually shaped to resemble a real analog meter face
+- Scale spacing manually shaped to resemble real analog meter face
 
-You can change the reference with:
+Change reference:
 
 ```bash
 ./build/analog_vu_meter --ref-dbfs -18
@@ -164,7 +161,7 @@ You can change the reference with:
 
 ## Command Line Options
 
-- `--list-devices` - Show available audio devices and usage
+- `--list-devices` - Show available audio devices + usage
 - `--device-type <0|1>` - 0=system output, 1=microphone
 - `--device-name <name>` - Specific device (PulseAudio name on Linux, CoreAudio UID on macOS)
 - `--ref-dbfs <db>` - Override reference dBFS for 0 VU
@@ -172,19 +169,35 @@ You can change the reference with:
 ## Platform Notes
 
 ### macOS
-- Uses CoreAudio's AudioQueue API for audio capture
-- Requires microphone permission (will be prompted on first run)
-- System audio capture requires a third-party loopback driver (e.g., BlackHole)
-- Creates a proper .app bundle
+- CoreAudio AudioQueue API for capture
+- Requires microphone permission (prompted on first run)
+- System audio capture needs third-party loopback driver (BlackHole)
+- Creates proper .app bundle
 
 ### Linux
-- Uses PulseAudio for audio capture
+- PulseAudio capture
 - Full PipeWire compatibility
 - System output monitoring works out of the box via sink monitors
+- Remembers last skin + window size via QSettings
+
+#### Tiling compositors (Hyprland, etc.)
+
+Tiling managers override client window size. For remembered size to apply, float window:
+
+```ini
+# ~/.config/hypr/hyprland.conf
+windowrule {
+    name = "analog-vu-meter-float"
+    match:title = "Analog VU Meter"
+    float = on
+}
+```
+
+If title match fails, find class via `hyprctl clients | grep -i vu`, use `match:class`. While tiled, compositor layout always wins over saved size.
 
 ## Contributions
 
-If you have improvements (bug fixes, calibration tweaks, new ideas), feel free to open a pull request. Even small cleanups are welcome.
+Improvements (bug fixes, calibration tweaks, ideas) welcome via pull request. Small cleanups too.
 
 ## License
 

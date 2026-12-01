@@ -2,9 +2,11 @@
 
 #include <QCloseEvent>
 #include <QFileDialog>
+#include <QGuiApplication>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QSettings>
 #include <QTimer>
 
 #if defined(ANALOGVU_HAS_LIBZIP) && (ANALOGVU_HAS_LIBZIP == 1)
@@ -13,7 +15,41 @@
 #include "StereoVUMeterWidget.h"
 #include "version.h"
 
-MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent) : QMainWindow(parent), audio_(options) {
+namespace {
+
+QSettings appSettings() {
+    return QSettings(QStringLiteral("AnalogVUMeterQt"), QStringLiteral("AnalogVUMeterQt"));
+}
+
+bool isValidStyleValue(int v) {
+    return v >= static_cast<int>(VUMeterStyle::Original) && v <= static_cast<int>(VUMeterStyle::Skin);
+}
+
+// CLI --device-name stays authoritative; otherwise restore the last
+// menu-selected source so a non-default mic survives restarts.
+AudioCapture::Options effectiveAudioOptions(AudioCapture::Options options) {
+    if (options.deviceName.isEmpty()) {
+        const QString saved = appSettings().value(QStringLiteral("audioSource")).toString();
+        if (!saved.isEmpty()) {
+            options.deviceName = saved;
+            options.deviceType = saved.endsWith(QLatin1String(".monitor")) ? 0 : 1;
+        }
+    }
+
+    // Referência dBFS persiste entre execuções (CLI continua autoritativo
+    // quando explicitamente setado — referenceDbfsOverride é true).
+    if (!options.referenceDbfsOverride) {
+        const int savedRef = appSettings().value(QStringLiteral("audio/referenceDbfs"), -14).toInt();
+        options.referenceDbfs = savedRef;
+        options.referenceDbfsOverride = true;   // consome a decisão
+    }
+    return options;
+}// namespace
+
+} // namespace
+
+MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent)
+    : QMainWindow(parent), audio_(effectiveAudioOptions(options)) {
     setWindowTitle("Analog VU Meter");
 
     meter_ = new StereoVUMeterWidget(this);
@@ -24,6 +60,19 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent) : 
 
     // Create the menu bar
     createMenuBar();
+    restoreAppearanceSettings();
+
+    // Audio failures used to be silent: errorOccurred was emitted but never
+    // connected. Show them; dedup because a failed switchDevice already
+    // warns through its return path while the async signal fires too.
+    connect(&audio_, &AudioCapture::errorOccurred, this, [this](const QString& message) {
+        if (message == lastErrorMessage_ && errorDialogTimer_.isValid() && errorDialogTimer_.elapsed() < 2000) {
+            return;
+        }
+        lastErrorMessage_ = message;
+        errorDialogTimer_.start();
+        QMessageBox::warning(this, tr("Audio capture error"), message);
+    });
 
     QString err;
     if (!audio_.start(&err)) {
@@ -39,13 +88,46 @@ MainWindow::MainWindow(const AudioCapture::Options& options, QWidget* parent) : 
     timer->setInterval(16);
     connect(timer, &QTimer::timeout, this, [this]() { meter_->setLevels(audio_.leftVuDb(), audio_.rightVuDb()); });
     timer->start();
+
+    geomSaveTimer_ = new QTimer(this);
+    geomSaveTimer_->setSingleShot(true);
+    geomSaveTimer_->setInterval(300);
+    connect(geomSaveTimer_, &QTimer::timeout, this, [this]() { saveWindowGeometry(); });
 }
 
 MainWindow::~MainWindow() { audio_.stop(); }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (geomSaveTimer_) {
+        geomSaveTimer_->stop();
+    }
+    // Hyprland kill (super+Q) delivers close during surface teardown:
+    // size reads back clamped to minimum and state as maximized.
+    // Never persist physically-impossible states over last good geometry.
+    const bool teardownArtifact = isMinimized() || (isMaximized() && size() == minimumSize());
+    if (!teardownArtifact) {
+        saveWindowGeometry();
+    }
+    saveAppearanceSettings();
     audio_.stop();
     QMainWindow::closeEvent(event);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    // Debounced (not immediate): kills via terminal (Ctrl+C) never fire
+    // closeEvent, and open/close animations emit transient sizes.
+    // QSettings buffers in memory, flush cost is negligible.
+    if (isVisible() && geomSaveTimer_) {
+        geomSaveTimer_->start();
+    }
+}
+
+void MainWindow::moveEvent(QMoveEvent* event) {
+    QMainWindow::moveEvent(event);
+    if (isVisible() && geomSaveTimer_) {
+        geomSaveTimer_->start();
+    }
 }
 
 void MainWindow::createMenuBar() {
@@ -208,18 +290,26 @@ void MainWindow::onDeviceSelected(QAction* action) {
 
     QString err;
     if (!audio_.switchDevice(deviceUID, &err)) {
+        // Register this message so the queued errorOccurred signal for the
+        // same failure does not pop a second dialog.
+        lastErrorMessage_ = err;
+        errorDialogTimer_.start();
         QMessageBox::warning(this,
                              tr("Device Switch Failed"),
                              tr("Failed to switch to device: %1\n\nError: %2").arg(action->text()).arg(err));
 
         // Refresh menu to restore correct selection
         refreshDeviceMenu();
+    } else {
+        // Persist only confirmed switches so a failed one is not restored
+        appSettings().setValue(QStringLiteral("audioSource"), deviceUID);
     }
 }
 
 void MainWindow::onReferenceSelected(QAction* action) {
-    int referenceDb = action->data().toInt();
+    const int referenceDb = action->data().toInt();
     audio_.setReferenceDbfs(static_cast<double>(referenceDb));
+    appSettings().setValue(QStringLiteral("audio/referenceDbfs"), referenceDb);
 }
 
 void MainWindow::refreshDeviceMenu() { populateDeviceMenu(); }
@@ -309,6 +399,7 @@ void MainWindow::onVectorStyleSelected(QAction* action) {
     skinManager_.clearActiveSkin();
     meter_->clearSkin();
     meter_->setStyle(style);
+    saveAppearanceSettings();
 }
 
 void MainWindow::onSkinSelected(QAction* action) {
@@ -324,6 +415,7 @@ void MainWindow::onSkinSelected(QAction* action) {
         skinManager_.clearActiveSkin();
         meter_->clearSkin();
         meter_->setStyle(VUMeterStyle::Skin);
+        saveAppearanceSettings();
         return;
     }
 
@@ -340,6 +432,86 @@ void MainWindow::onSkinSelected(QAction* action) {
     skinManager_.setActiveSkinId(skinId);
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
+    saveAppearanceSettings();
+}
+
+void MainWindow::saveAppearanceSettings() {
+    QSettings settings = appSettings();
+    settings.setValue(QStringLiteral("appearance/style"), static_cast<int>(meter_->style()));
+    settings.setValue(QStringLiteral("appearance/skinId"), skinManager_.activeSkinId());
+}
+
+void MainWindow::saveWindowGeometry() {
+    QSettings settings = appSettings();
+    settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
+    settings.setValue(QStringLiteral("window/width"), width());
+    settings.setValue(QStringLiteral("window/height"), height());
+    settings.setValue(QStringLiteral("window/maximized"), isMaximized());
+}
+
+void MainWindow::restoreAppearanceSettings() {
+    QSettings settings = appSettings();
+
+    const QByteArray geom = settings.value(QStringLiteral("window/geometry")).toByteArray();
+    if (!geom.isEmpty()) {
+        restoreGeometry(geom);
+    }
+
+    // Fallback when restoreGeometry was clamped or ignored (tiling
+    // compositors like Hyprland, screen changes): reapply explicit size.
+    // A maximized flag paired with minimum size is a teardown artifact
+    // already on disk: ignore the flag, keep the size.
+    const int savedW = settings.value(QStringLiteral("window/width"), 0).toInt();
+    const int savedH = settings.value(QStringLiteral("window/height"), 0).toInt();
+    const bool coherentMax = settings.value(QStringLiteral("window/maximized"), false).toBool() &&
+                             (savedW > minimumWidth() || savedH > minimumHeight());
+    // On Wayland never rely on maximize: compositors (Hyprland
+    // suppress-maximize rule) can swallow the request and the window
+    // falls back to minimum size. Explicit resize always wins there.
+    const bool isWayland =
+        QGuiApplication::platformName().startsWith(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    if (coherentMax && !isWayland) {
+        showMaximized();
+    } else if (savedW >= minimumWidth() && savedH >= minimumHeight() && size() != QSize(savedW, savedH)) {
+        resize(savedW, savedH);
+    }
+
+    const int styleValue =
+        settings.value(QStringLiteral("appearance/style"), static_cast<int>(VUMeterStyle::Skin)).toInt();
+    if (!isValidStyleValue(styleValue)) {
+        populateStyleMenu();
+        return;
+    }
+
+    const VUMeterStyle style = static_cast<VUMeterStyle>(styleValue);
+    if (style != VUMeterStyle::Skin) {
+        skinManager_.clearActiveSkin();
+        meter_->clearSkin();
+        meter_->setStyle(style);
+        populateStyleMenu();
+        return;
+    }
+
+    const QString skinId = settings.value(QStringLiteral("appearance/skinId")).toString();
+    if (skinId.isEmpty()) {
+        meter_->setStyle(VUMeterStyle::Skin);
+        populateStyleMenu();
+        return;
+    }
+
+    const SkinManager::LoadedSkin loaded = skinManager_.loadSkin(skinId);
+    if (!loaded.ok) {
+        skinManager_.clearActiveSkin();
+        meter_->clearSkin();
+        meter_->setStyle(VUMeterStyle::Skin);
+        populateStyleMenu();
+        return;
+    }
+
+    skinManager_.setActiveSkinId(skinId);
+    meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
+    meter_->setStyle(VUMeterStyle::Skin);
+    populateStyleMenu();
 }
 
 void MainWindow::importSkin() {
@@ -372,6 +544,7 @@ void MainWindow::importSkin() {
     skinManager_.setActiveSkinId(r.skinName);
     meter_->setSkinPackage(loaded.package, loaded.singleScale, loaded.leftScale, loaded.rightScale);
     meter_->setStyle(VUMeterStyle::Skin);
+    saveAppearanceSettings();
     populateStyleMenu();
 #endif
 }
